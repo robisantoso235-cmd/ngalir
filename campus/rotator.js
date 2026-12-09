@@ -19,9 +19,9 @@
 //   - upstream dipilih LRU per CONNECT (adil, bukan acak)
 //   - upstream yang gagal dilewati, request dicoba ke upstream berikutnya
 //   - upstream yang gagal 2x beruntun diistirahatkan 30 s
-//   - /rotate HANYA menutup tunnel yang sudah diam >= --rotate-idle ms; tunnel
-//     yang masih mengalir dipertahankan supaya stream yang jalan tidak putus
-//     (dulu semua tunnel ditutup -> ECONNRESET pada retry OpenCode)
+//   - /rotate HANYA menutup tunnel yang sudah diam >= --rotate-idle ms (default
+//     15 menit, 0 = tidak menutup apa pun); tunnel yang masih mengalir tidak
+//     pernah diputus supaya stream yang jalan tidak jadi ECONNRESET
 //   - /rotate?hard=1 menutup semua tunnel (reset total, dipakai manual)
 //   - log ringkas ke rotator.log (matikan dengan --log "")
 'use strict';
@@ -58,11 +58,11 @@ const keepaliveTarget = arg('keepalive-target', 'www.cloudflare.com:443');
 // Ambang "tunnel dianggap menganggur" untuk /rotate. Tunnel yang masih punya
 // lalu lintas dua arah TIDAK ditutup: menutupnya memutus stream yang sedang
 // dipakai OpenCode dan muncul sebagai ECONNRESET di retry berikutnya.
-// Default 120 s: koneksi keep-alive yang sudah lama menganggur dibersihkan,
-// sementara stream yang lambat tapi masih hidup tetap aman.
-// 0 = tutup semua tunnel yang sudah established (reset agresif), cocok hanya
-// kalau memang ingin memaksa semua koneksi pindah device.
-const rotateIdleMs = Math.max(0, Number(arg('rotate-idle', '120000')));
+// Default 15 menit: hanya koneksi yang benar-benar mati dibersihkan. Stream
+// yang sedang menunggu jawaban model bisa diam lama tanpa byte, jadi ambangnya
+// sengaja jauh. 0 = jangan tutup apa pun saat /rotate (hanya hitung); reset
+// total tetap bisa lewat /rotate?hard=1.
+const rotateIdleMs = Math.max(0, Number(arg('rotate-idle', '900000')))
 
 function parseUpstream(spec) {
   const s = String(spec).trim();
@@ -428,7 +428,7 @@ function closeTunnels(opts) {
   for (const rec of Array.from(tunnels)) {
     if (!rec.established) {
       if (!hard) { pending++; continue; }
-    } else if (!hard && now - rec.lastActive < idleMs) {
+    } else if (!hard && (idleMs <= 0 || now - rec.lastActive < idleMs)) {
       kept++;
       continue;
     }
@@ -453,7 +453,7 @@ if (controlPort) {
       const r = closeTunnels({ hard });
       log(
         'rotate: ' + r.closed + ' tunnel ditutup, ' + r.kept + ' aktif dipertahankan, ' +
-        r.pending + ' handshake' + (hard ? ' (hard)' : ' (idle>=' + rotateIdleMs + 'ms)')
+        r.pending + ' handshake' + (hard ? ' (hard)' : rotateIdleMs > 0 ? ' (idle>=' + rotateIdleMs + 'ms)' : ' (sweep off)')
       );
       writeStatus(true);
       return send(200, {

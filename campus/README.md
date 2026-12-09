@@ -142,9 +142,10 @@ MASQUE untuk diputar). Yang memutar IP adalah `rotator.js` per CONNECT; plugin
 menjawab `{"status":"disabled"}`.
 
 `/rotate` hanya menutup tunnel yang sudah **menganggur** (`--rotate-idle`, default
-120 s). Tunnel yang masih mengalir tidak diputus, jadi retry OpenCode tidak lagi
-berubah menjadi `ECONNRESET`; yang membuat IP berganti adalah CONNECT baru (epoch
-proxy di-bump) yang mendarat di device WARP lain lewat LRU.
+15 menit; `0` = tidak menutup apa pun). Tunnel yang masih mengalir tidak pernah
+diputus, jadi retry OpenCode tidak lagi berubah menjadi `ECONNRESET`; yang membuat
+IP berganti adalah CONNECT baru (epoch proxy di-bump) yang mendarat di device WARP
+lain lewat LRU.
 
 ## Cara kerja
 
@@ -256,7 +257,7 @@ gratis dipakai bersama (`104.28.x`), jadi rotasi tidak mengganti IP.
 rotator sebagai fallback:
 
 ```powershell
-curl.exe -s -X POST http://127.0.0.1:8898/rotate      # {"status":"ok","closed":0,"kept":1,"pending":0,"idle_ms":120000}
+curl.exe -s -X POST http://127.0.0.1:8898/rotate      # {"status":"ok","closed":0,"kept":1,"pending":0,"idle_ms":900000}
 curl.exe -s -X POST "http://127.0.0.1:8898/rotate?hard=1"   # tutup semua tunnel
 ```
 
