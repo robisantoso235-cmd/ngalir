@@ -989,6 +989,8 @@ async function doSwitchEgress(context: any, mode: "masque" | "http-connect"): Pr
     return null
   }
   if (String(cfg?.egress?.mode || "") === mode) {
+    // Config sudah http-connect tapi pool mati (mis. habis reboot): nyalakan.
+    if (mode === "http-connect" && !(await ensureCampusPool(context))) return null
     context.ui.toast.show({
       title: BRAND,
       message: `Egress sudah ${label}`,
