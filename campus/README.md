@@ -8,6 +8,8 @@ Dua profil, satu pengatur: **SSID yang menentukan transport**.
 | SSID kampus (`UNDIPConnect`) | `profiles\campus.json` | **HTTP/2 di atas TCP 443**: `usque socks --http2` (4 device) -> `rotator.js` -> daemon `http-connect` | round-robin per CONNECT, IPv6 unik per device |
 | kampus, pool gagal start | `profiles\campus-fallback.json` | `direct` | tidak ada (sementara, sampai pool hidup lagi) |
 
+Folder ini disalin otomatis oleh `setup.ps1` di root repo (langkah 3).
+
 Kontrak runtime yang dipakai:
 
 - config JSON dengan field `listen/control/allow/allow_ports/egress/rotate/limits`,
@@ -41,7 +43,7 @@ Kontrak runtime yang dipakai:
     recycle.ps1                putar alamat satu device tanpa daftar device baru (PATCH /reg/{id})
     pool-status.ps1/.json      status pool untuk UI/plugin
     diagnosa.ps1               diagnosa read-only (SSID, drift, daemon, pool, jalur nyata)
-    tools\usque.exe            klien MASQUE (HTTP/2 & QUIC) - tidak disertakan di repo
+    tools\usque.exe            klien MASQUE (HTTP/2 & QUIC) - diunduh setup.ps1
     tools\genkey.js            pembuat kunci P-256 untuk enroll MASQUE
     warp\warp-N.json           kredensial device WARP (jangan dihapus)
     warp\burnt.json            blacklist prefix /64 (kedaluwarsa 00:01 UTC)

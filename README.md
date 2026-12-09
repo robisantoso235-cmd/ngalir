@@ -7,6 +7,38 @@ jaringan kampus yang memblokir QUIC bukan lagi tembok — NGALIR memutar alamat
 keluar dan memilih transport yang lolos, otomatis, tanpa mengubah cara pakai
 OpenCode.
 
+## Pasang: sekali jalan
+
+Windows + OpenCode sudah terpasang. Tidak perlu Go, tidak perlu `gh`.
+
+```powershell
+git clone https://github.com/robisantoso235-cmd/ngalir.git
+cd ngalir
+.\setup.cmd
+```
+
+Tanpa git: **Code → Download ZIP**, ekstrak, klik dua kali `setup.cmd`.
+
+Yang dikerjakan `setup.ps1` dalam satu tarikan napas:
+
+1. pasang binary bawaan repo (`bin\unlimitedcode.exe`) + plugin ke OpenCode;
+2. tulis `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` ke service OpenCode;
+3. salin overlay campus ke `%LOCALAPPDATA%\UnlimitedCode\campus`;
+4. unduh `usque.exe` (transport HTTP/2) kalau belum ada;
+5. buat `config.json` dari profil home kalau belum ada;
+6. nyalakan daemon dan tunggu `/health` hijau;
+7. cocokkan profil dengan SSID sekarang (rumah → MASQUE, `UNDIPConnect` → HTTP/2);
+8. pasang watcher wifi di Startup supaya pindah jaringan tertangani sendiri.
+
+Selesai itu **restart OpenCode sekali**, lalu `/ngalir`.
+
+Opsi: `-Mode campus|home` paksa profil, `-DryRun` lihat rencana tanpa mengubah,
+`-From source` build sendiri (butuh Go 1.25+), `-Binary <path>` pakai exe lain,
+`-NoUsque`, `-NoAutostart`, `-SkipReconcile`.
+
+Aman diulang kapan saja (repair/update): file yang sudah sama dilewati, kredensial
+WARP, log, dan backup tidak pernah ditimpa.
+
 ## Hambatan yang dijawab
 
 | Hambatan | Yang dilakukan NGALIR |
@@ -50,6 +82,9 @@ control API 127.0.0.1:42988: /health /status /rotate /event
 ## Struktur
 
 ```text
+setup.ps1                installer: binary, plugin, overlay, daemon, autostart
+setup.cmd                pembungkus klik-dua-kali
+bin/unlimitedcode.exe    binary siap pakai (dipakai setup.ps1)
 plugin/
   unlimitedcode.ts       server plugin: retry bridge + pemicu rotasi
   tui.tsx                TUI: menu kontrol, stats, dialog detail
@@ -69,32 +104,33 @@ campus/
 cmd/ internal/           daemon, proxy CONNECT, control API, MASQUE, rotasi
 ```
 
-## Build & install
-
-Butuh Go 1.25+.
-
-```sh
-go build -trimpath -ldflags "-s -w -X main.version=0.3.6" -o unlimitedcode.exe ./cmd/unlimitedcode
-./unlimitedcode.exe install
-```
-
-`install` menyalin plugin ke `~/.config/opencode/plugins/unlimitedcode/`
-(`server.ts`, `tui.tsx`, `gui-experimental.js`) dan menyiapkan env proxy OpenCode.
-Restart OpenCode setelah install.
-
 ## Overlay kampus
 
-1. Salin isi `campus/` ke `%LOCALAPPDATA%\UnlimitedCode\campus\`.
-2. Sediakan `campus\tools\usque.exe` (klien usque, tidak disertakan) dan
-   `campus\warp\warp-N.json` (kredensial device WARP, tidak disertakan).
-3. Jalankan `campus\wifi-mode.cmd` (atau pasang shortcut-nya di Startup).
-4. Buka `/ngalir` di OpenCode untuk kontrol manual.
+`setup.ps1` sudah menyalin overlay dan mengunduh `usque.exe`. Sisanya berjalan
+sendiri: `pool-on.ps1` mendaftarkan device WARP baru bila `campus\warp\warp-N.json`
+belum ada, lalu menjalankan 4 instance `usque socks --http2` di port `11001..11004`
+dengan rotator di `8899`.
+
+Syarat tambahan di kampus: Node.js (dipakai `rotator.js`) dan DC / akun WARP yang
+bisa registrasi. Di rumah tidak ada syarat tambahan.
 
 Detail perilaku, syarat jaringan, dan rollback ada di
 [`campus/README.md`](campus/README.md). Runtime membuat `campus\warp\burnt.json`,
 `campus\warp\prefixes.json`, `campus\logs\`, dan `campus\manual.json`; semuanya
 tidak masuk repo. Kredensial WARP, token control, dan log juga tidak pernah
 di-commit (lihat `.gitignore`).
+
+## Build dari source (opsional)
+
+Butuh Go 1.25+.
+
+```sh
+go build -trimpath -ldflags "-s -w -X main.version=0.3.6" -o bin/unlimitedcode.exe ./cmd/unlimitedcode
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -From source
+```
+
+Atau langsung: `./bin/unlimitedcode.exe install` (binary, plugin, dan env proxy),
+lalu `powershell -File .\setup.ps1 -From source` untuk overlay + daemon.
 
 ## Lisensi
 

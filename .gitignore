@@ -33,3 +33,6 @@ campus/ip-history.json
 campus/tools/warp*.json
 campus/tools/*.log
 campus/legacy/
+
+# Bundled installer binary (dipakai setup.ps1 supaya tidak butuh Go/gh)
+!bin/unlimitedcode.exe
