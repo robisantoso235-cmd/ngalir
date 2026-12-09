@@ -324,8 +324,9 @@ async function requestRotate(event: any, type = "provider.free-limit"): Promise<
   }
   // Mode egress http-connect: daemon tidak bisa rotate ({"status":"disabled"}),
   // padahal retry di tunnel lama tetap memakai IP yang sudah kena 429.
-  // Rotator dipakai sebagai pengganti: tutup tunnel lama, lalu bump epoch supaya
-  // Bun membuka CONNECT baru ke device WARP lain (IP keluar baru).
+  // Rotator dipakai sebagai pengganti: buang tunnel yang sudah menganggur, lalu
+  // bump epoch supaya Bun membuka CONNECT baru ke device WARP lain (IP baru).
+  // Tunnel yang masih mengalir tidak ditutup, jadi stream lain tidak ECONNRESET.
   if (await rotateViaRotator()) {
     setProxyEpoch(0)
     return { retry: true, delay: 150 }
@@ -401,11 +402,13 @@ async function setup(ctx: any): Promise<void> {
         (status === 429 || /FreeUsageLimitError|free.?usage.?limit|free.?limit|today's free messages/i.test(errMsg)))
 
     if (!isFreeLimit) {
-      // Self-heal proxy/tunnel failures invisibly. On the first transport reset
-      // (attempt <= 2), retry cleanly without rotating: when a sibling sub-agent
-      // just rotated, CloseTunnels() resets active sockets so they move onto the
-      // new slot; rotating again would burn the brand-new slot with 0 bytes sent.
-      // Only trigger a transport rotate if the failure persists on attempt >= 3.
+      // Self-heal proxy/tunnel failures invisibly. Retry the first resets
+      // (attempt <= 2) without rotating: usque often closes a tunnel while it is
+      // idle, and the retry alone re-opens it. Rotator /rotate only sweeps
+      // tunnels idle for --rotate-idle ms (default 120 s), so rotating never
+      // kills an in-flight stream; the epoch bump still forces the retry onto a
+      // fresh CONNECT (new WARP device/IP). Rotate only if the reset persists
+      // on attempt >= 3.
       const isTransport =
         errType === "provider.transport" ||
         /ECONNREFUSED|Unable to connect|ERR_PROXY_TUNNEL|502 Bad Gateway|ECONNRESET|socket connection was closed/i.test(

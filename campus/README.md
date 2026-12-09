@@ -141,6 +141,11 @@ MASQUE untuk diputar). Yang memutar IP adalah `rotator.js` per CONNECT; plugin
 (`server.ts`) otomatis memakai `POST http://127.0.0.1:8898/rotate` saat daemon
 menjawab `{"status":"disabled"}`.
 
+`/rotate` hanya menutup tunnel yang sudah **menganggur** (`--rotate-idle`, default
+120 s). Tunnel yang masih mengalir tidak diputus, jadi retry OpenCode tidak lagi
+berubah menjadi `ECONNRESET`; yang membuat IP berganti adalah CONNECT baru (epoch
+proxy di-bump) yang mendarat di device WARP lain lewat LRU.
+
 ## Cara kerja
 
 ```text
@@ -251,8 +256,12 @@ gratis dipakai bersama (`104.28.x`), jadi rotasi tidak mengganti IP.
 rotator sebagai fallback:
 
 ```powershell
-curl.exe -s -X POST http://127.0.0.1:8898/rotate      # {"status":"ok","closed":2}
+curl.exe -s -X POST http://127.0.0.1:8898/rotate      # {"status":"ok","closed":0,"kept":1,"pending":0,"idle_ms":120000}
+curl.exe -s -X POST "http://127.0.0.1:8898/rotate?hard=1"   # tutup semua tunnel
 ```
+
+`closed` = tunnel yang ditutup, `kept` = tunnel aktif yang dipertahankan, `pending` =
+CONNECT yang masih handshake (tidak disentuh).
 
 Alamat kontrol rotator ada di `campus\pool-status.json` (`"control": 8898`), ditulis
 ulang tiap 5 detik; plugin mengabaikannya kalau lebih tua dari 30 detik. Plugin dibaca

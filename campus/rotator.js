@@ -16,9 +16,13 @@
 //   node rotator.js --port 8899 --upstreams 11001,11002          (http, default)
 //
 // Perilaku:
-//   - round-robin per CONNECT (adil, bukan acak)
+//   - upstream dipilih LRU per CONNECT (adil, bukan acak)
 //   - upstream yang gagal dilewati, request dicoba ke upstream berikutnya
 //   - upstream yang gagal 2x beruntun diistirahatkan 30 s
+//   - /rotate HANYA menutup tunnel yang sudah diam >= --rotate-idle ms; tunnel
+//     yang masih mengalir dipertahankan supaya stream yang jalan tidak putus
+//     (dulu semua tunnel ditutup -> ECONNRESET pada retry OpenCode)
+//   - /rotate?hard=1 menutup semua tunnel (reset total, dipakai manual)
 //   - log ringkas ke rotator.log (matikan dengan --log "")
 'use strict';
 
@@ -51,6 +55,14 @@ const controlPort = Number(arg('control', '0'));
 // 0 = matikan. Kegagalan keepalive hanya dicatat, TIDAK memicu cooldown.
 const keepaliveSec = Number(arg('keepalive', '15'));
 const keepaliveTarget = arg('keepalive-target', 'www.cloudflare.com:443');
+// Ambang "tunnel dianggap menganggur" untuk /rotate. Tunnel yang masih punya
+// lalu lintas dua arah TIDAK ditutup: menutupnya memutus stream yang sedang
+// dipakai OpenCode dan muncul sebagai ECONNRESET di retry berikutnya.
+// Default 120 s: koneksi keep-alive yang sudah lama menganggur dibersihkan,
+// sementara stream yang lambat tapi masih hidup tetap aman.
+// 0 = tutup semua tunnel yang sudah established (reset agresif), cocok hanya
+// kalau memang ingin memaksa semua koneksi pindah device.
+const rotateIdleMs = Math.max(0, Number(arg('rotate-idle', '120000')));
 
 function parseUpstream(spec) {
   const s = String(spec).trim();
@@ -313,7 +325,7 @@ function keepAlive(s) {
   });
 }
 
-function tryConnect(target, client, attempt) {
+function tryConnect(target, client, attempt, rec) {
   if (attempt >= state.length) {
     log('CONNECT ' + target + ' GAGAL: semua upstream error');
     if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
@@ -329,13 +341,24 @@ function tryConnect(target, client, attempt) {
   via(s, target, (err, up, leftover) => {
     if (err) {
       markFail(s, err.message);
-      return tryConnect(target, client, attempt + 1);
+      return tryConnect(target, client, attempt + 1, rec);
     }
     markOk(s);
     log('CONNECT ' + target + ' -> ' + s.proto + ' ' + s.host + ':' + s.port);
     if (client.destroyed) { up.destroy(); return; }
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     if (leftover) client.write(leftover);
+
+    // Tunnel resmi hidup: catat upstream + aktivitas dua arah. Listener 'data'
+    // hanya menyentuh timestamp, aliran byte tetap lewat pipe di bawah.
+    if (rec) {
+      rec.up = up;
+      rec.established = true;
+      rec.lastActive = Date.now();
+      const touch = () => { rec.lastActive = Date.now(); };
+      client.on('data', touch);
+      up.on('data', touch);
+    }
 
     client.setTimeout(0);
     client.on('error', () => up.destroy());
@@ -347,12 +370,22 @@ function tryConnect(target, client, attempt) {
   });
 }
 
+// Tunnel hidup dicatat sebagai record, bukan socket mentah, supaya /rotate bisa
+// membedakan tunnel yang masih mengalir dari yang cuma keep-alive menganggur.
+// rec.established = false berarti masih handshake CONNECT (belum ada byte user).
 const tunnels = new Set();
 
+function addTunnel(client) {
+  const rec = { client, up: null, at: Date.now(), lastActive: Date.now(), established: false };
+  tunnels.add(rec);
+  const drop = () => { tunnels.delete(rec); };
+  client.on('close', drop);
+  client.on('error', drop);
+  return rec;
+}
+
 const server = net.createServer((client) => {
-  tunnels.add(client);
-  client.on('close', () => tunnels.delete(client));
-  client.on('error', () => tunnels.delete(client));
+  const rec = addTunnel(client);
   client.setTimeout(30000);
   let head = Buffer.alloc(0);
   const onData = (chunk) => {
@@ -369,7 +402,7 @@ const server = net.createServer((client) => {
       client.end('HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n');
       return;
     }
-    tryConnect(m[1], client, 0);
+    tryConnect(m[1], client, 0, rec);
   };
   client.on('data', onData);
   client.on('error', () => client.destroy());
@@ -382,14 +415,29 @@ server.on('error', (e) => {
   process.exit(1);
 });
 
-function closeTunnels() {
+// hard=true: tutup semua tunnel (reset total).
+// hard=false: hanya tunnel established yang diam >= rotateIdleMs; tunnel yang
+// masih mengalir dan yang masih handshake CONNECT dibiarkan hidup.
+function closeTunnels(opts) {
+  const hard = !!(opts && opts.hard);
+  const idleMs = opts && opts.idleMs !== undefined ? opts.idleMs : rotateIdleMs;
+  const now = Date.now();
   let closed = 0;
-  for (const s of Array.from(tunnels)) {
+  let kept = 0;
+  let pending = 0;
+  for (const rec of Array.from(tunnels)) {
+    if (!rec.established) {
+      if (!hard) { pending++; continue; }
+    } else if (!hard && now - rec.lastActive < idleMs) {
+      kept++;
+      continue;
+    }
     closed++;
-    try { s.destroy(); } catch { /* ignore */ }
+    try { rec.client.destroy(); } catch { /* ignore */ }
+    try { if (rec.up) rec.up.destroy(); } catch { /* ignore */ }
+    tunnels.delete(rec);
   }
-  tunnels.clear();
-  return closed;
+  return { closed, kept, pending };
 }
 
 if (controlPort) {
@@ -400,16 +448,29 @@ if (controlPort) {
       res.end(JSON.stringify(obj));
     };
     if (url === '/rotate' && (req.method === 'POST' || req.method === 'GET')) {
-      const closed = closeTunnels();
-      log('rotate: ' + closed + ' tunnel ditutup');
+      const q = new URL('http://rotator' + (req.url || '')).searchParams;
+      const hard = q.get('hard') === '1' || q.get('all') === '1';
+      const r = closeTunnels({ hard });
+      log(
+        'rotate: ' + r.closed + ' tunnel ditutup, ' + r.kept + ' aktif dipertahankan, ' +
+        r.pending + ' handshake' + (hard ? ' (hard)' : ' (idle>=' + rotateIdleMs + 'ms)')
+      );
       writeStatus(true);
-      return send(200, { status: 'ok', closed });
+      return send(200, {
+        status: 'ok',
+        closed: r.closed,
+        kept: r.kept,
+        pending: r.pending,
+        idle_ms: rotateIdleMs,
+        hard: hard,
+      });
     }
     if (url === '/status') {
       const now = Date.now();
       return send(200, {
         status: 'ok',
         tunnels: tunnels.size,
+        idle_ms: rotateIdleMs,
         total: state.length,
         healthy: state.filter(s => s.until <= now).length,
       });
