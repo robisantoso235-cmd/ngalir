@@ -32,6 +32,10 @@
     powershell -ExecutionPolicy Bypass -File pool-on.ps1 -Devices 5
     powershell -ExecutionPolicy Bypass -File pool-on.ps1 -Quic
     powershell -ExecutionPolicy Bypass -File pool-on.ps1 -NoRestart
+    powershell -ExecutionPolicy Bypass -File pool-on.ps1 -Http2 -NoRestart -Quick
+
+  -Quick: lewati verifikasi exit IP / proxy (dipakai UI saat switch profil,
+          supaya tombol tidak menunggu puluhan detik).
 #>
 [CmdletBinding()]
 param(
@@ -41,7 +45,8 @@ param(
   [int]$ControlPort = 8898,
   [switch]$Http2,
   [switch]$Quic,
-  [switch]$NoRestart
+  [switch]$NoRestart,
+  [switch]$Quick
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -316,6 +321,7 @@ if (-not $rok) {
 Write-Step "rotator: 127.0.0.1:$RotatorPort -> $($devPorts.Count) upstream SOCKS5 (control $ControlPort)"
 Start-Sleep -Milliseconds 800
 
+if (-not $Quick) {
 # 6. bukti langsung: exit IP per upstream harus IPv6 dan berbeda
 Write-Host ''
 Write-Host '  exit IP langsung lewat rotator (ipv6.icanhazip.com):' -ForegroundColor Cyan
@@ -333,6 +339,8 @@ if ($dUniq.Count -ge 2) {
   Write-Host '  rotator: IP tidak berubah - cek campus\logs\rotator.log.' -ForegroundColor Yellow
 } else {
   Write-Host '  rotator: tidak ada balasan - cek logs\usque-*.err.' -ForegroundColor Yellow
+}
+
 }
 
 # 7. config UnlimitedCode = campus\profiles\campus.json (satu sumber kebenaran)
@@ -371,6 +379,7 @@ for ($t = 0; $t -lt 40; $t++) { Start-Sleep -Milliseconds 500; if (Get-DaemonHea
 if (-not $ok) { Write-Host '  daemon tidak menjawab /health - cek logs\unlimitedcode.log' -ForegroundColor Yellow; exit 1 }
 Write-Step 'daemon hidup'
 
+if (-not $Quick) {
 # 9. bukti lewat proxy UC (jalur yang dipakai opencode)
 Write-Host ''
 Write-Host '  lewat proxy UnlimitedCode 127.0.0.1:42987:' -ForegroundColor Cyan
@@ -400,3 +409,4 @@ if ($uc.Count -eq 0) {
 }
 Write-Host ''
 Write-Host 'Matikan pool: pool-off.ps1' -ForegroundColor Green
+}

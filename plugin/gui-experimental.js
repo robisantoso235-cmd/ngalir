@@ -69,6 +69,42 @@ async function rotateViaRotator() {
   }
 }
 
+async function probeRotator() {
+  try {
+    await fetch("http://127.0.0.1:8899/", { signal: AbortSignal.timeout(1200) })
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Rotator belum menjawab: nyalakan pool kampus sendiri (usque --http2 + rotator)
+// supaya rotate tidak berhenti dengan pesan "jalankan pool-on.ps1".
+async function ensureCampusPool() {
+  if (await probeRotator()) return true
+  const script = path.join(stateHome(), "campus", "pool-on.ps1")
+  if (!fs.existsSync(script)) return false
+  const child = spawn(
+    "powershell",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Http2", "-NoRestart", "-Quick"],
+    { windowsHide: true, stdio: "ignore" },
+  )
+  let failed = false
+  child.on("exit", (code) => {
+    if (code !== 0) failed = true
+  })
+  const deadline = Date.now() + 180000
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500))
+    if (await probeRotator()) return true
+    if (failed) break
+  }
+  try {
+    child.kill()
+  } catch {}
+  return false
+}
+
 function readConfigJSON() {
   try {
     return JSON.parse(fs.readFileSync(path.join(stateHome(), "config.json"), "utf8"))
@@ -990,7 +1026,9 @@ exports.default = sdk.Plugin.define({
         // memutar, jadi minta rotator menutup tunnel lama -> CONNECT berikutnya
         // keluar lewat device WARP lain (IP baru).
         const t0 = Date.now()
-        if (await rotateViaRotator()) {
+        let rotated = await rotateViaRotator()
+        if (!rotated && (await ensureCampusPool())) rotated = await rotateViaRotator()
+        if (rotated) {
           const summary = await fetchSummary()
           return { ok: true, ip: summary.ip, durationMs: Date.now() - t0, via: "rotator" }
         }
@@ -1089,7 +1127,7 @@ exports.default = sdk.Plugin.define({
           // Rotate daemon memang off di mode http-connect; rotator.js yang memutar
           // per CONNECT. Pesan jangan menyalahkan "daemon unreachable".
           description: !res?.ok
-            ? `Rotate gagal: rotate daemon off (egress http-connect) dan rotator.js tidak menjawab — jalankan pool-on.ps1 di folder campus`
+            ? `Rotate gagal: rotate daemon off (egress http-connect) dan rotator 8899 tidak menjawab`
             : res.via === "rotator"
               ? `Rotator: tunnel ditutup (${res.durationMs}ms) — CONNECT berikutnya lewat device WARP lain`
               : `Rotated in ${res.durationMs}ms → ${res.ip}`,

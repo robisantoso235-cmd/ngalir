@@ -740,7 +740,11 @@ async function doRotate(context: any): Promise<any | null> {
     duration: 2000,
   })
   const res = await controlCall("/rotate", "POST", {}, ROTATE_TIMEOUT_MS)
-  const closed = res?.status === "ok" ? null : await rotateViaRotator()
+  let closed = res?.status === "ok" ? null : await rotateViaRotator()
+  // Mode http-connect tapi pool mati: nyalakan dulu, lalu putar.
+  if (res?.status !== "ok" && closed === null && (await ensureCampusPool(context, true))) {
+    closed = await rotateViaRotator()
+  }
   const st = await controlCall("/status", "GET", undefined, 2_000)
   const ip = shortenIPv6(st?.pool?.active_ip || "?")
   if (res?.status === "ok") {
@@ -760,7 +764,7 @@ async function doRotate(context: any): Promise<any | null> {
   } else {
     const why =
       res?.status === "disabled"
-        ? "rotate daemon off (egress http-connect) dan rotator.js tidak menjawab — jalankan pool-on.ps1 di folder campus"
+        ? "rotate daemon off (egress http-connect) dan rotator 8899 tidak menjawab"
         : res?.error || "daemon unreachable"
     context.ui.toast.show({
       title: BRAND,
@@ -863,6 +867,113 @@ async function rotatorReachable(): Promise<boolean> {
   }
 }
 
+
+// Nyalakan pool kampus (usque --http2 + rotator 8899) kalau belum menjawab.
+// Tombol "Switch to HTTPS" / "Retry HTTPS pool" memakai ini supaya tidak perlu
+// menjalankan pool-on.ps1 manual.
+async function ensureCampusPool(context: any, quiet = false): Promise<boolean> {
+  if (await rotatorReachable()) return true
+  const script = join(stateHome(), "campus", "pool-on.ps1")
+  if (!existsSync(script)) {
+    if (!quiet) {
+      context.ui.toast.show({
+        title: BRAND,
+        message: "campus\pool-on.ps1 tidak ada - overlay kampus belum terpasang",
+        variant: "error",
+        duration: 7000,
+      })
+    }
+    return false
+  }
+  if (!quiet) {
+    context.ui.toast.show({
+      title: BRAND,
+      message: "Menyalakan pool campus: usque --http2 + rotator (1-2 menit)…",
+      variant: "info",
+      duration: 180_000,
+    })
+  }
+  const child = spawn(
+    "powershell",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Http2", "-NoRestart", "-Quick"],
+    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+  )
+  let tail = ""
+  const grab = (chunk: Buffer) => {
+    tail = (tail + chunk.toString()).slice(-4000)
+  }
+  child.stdout?.on("data", grab)
+  child.stderr?.on("data", grab)
+  let failed = false
+  child.on("exit", (code) => {
+    if (code !== 0) failed = true
+  })
+  const deadline = Date.now() + 180_000
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500))
+    if (await rotatorReachable()) break
+    if (failed) break
+  }
+  if (!(await rotatorReachable())) {
+    try {
+      child.kill()
+    } catch {}
+    if (!quiet) {
+      const last = tail
+        .trim()
+        .split(/\r?\n/)
+        .filter((line) => line.trim().length > 0)
+        .slice(-2)
+        .join(" ")
+      context.ui.toast.show({
+        title: BRAND,
+        message: `Pool campus gagal menyala${last ? `: ${last}` : ""} - cek campus\logs\pool-on.last.out`,
+        variant: "error",
+        duration: 10_000,
+      })
+    }
+    return false
+  }
+  if (!quiet) {
+    context.ui.toast.show({
+      title: BRAND,
+      message: "Pool campus hidup: rotator 8899 siap",
+      variant: "success",
+      duration: 4000,
+    })
+  }
+  return true
+}
+
+// Kebalikannya: matikan usque/rotator sebelum pindah ke MASQUE supaya tidak
+// ada proses pool yang tertinggal.
+async function stopCampusPool(): Promise<void> {
+  if (!(await rotatorReachable())) return
+  const script = join(stateHome(), "campus", "pool-off.ps1")
+  if (!existsSync(script)) return
+  await new Promise<void>((resolve) => {
+    const child = spawn(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-NoRestart"],
+      { windowsHide: true, stdio: "ignore" },
+    )
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+      resolve()
+    }, 25_000)
+    child.on("exit", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+    child.on("error", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
 // Tombol egress: "masque" = WARP native di dalam daemon (wifi biasa / QUIC),
 // "http-connect" = pool usque + rotator (UNDIPConnect, karena UDP diblokir).
 async function doSwitchEgress(context: any, mode: "masque" | "http-connect"): Promise<any | null> {
@@ -886,14 +997,10 @@ async function doSwitchEgress(context: any, mode: "masque" | "http-connect"): Pr
     })
     return await controlCall("/status", "GET", undefined, 2_000)
   }
-  if (mode === "http-connect" && !(await rotatorReachable())) {
-    context.ui.toast.show({
-      title: BRAND,
-      message: "Rotator 127.0.0.1:8899 tidak menjawab — jalankan campus\\pool-on.ps1 dulu",
-      variant: "error",
-      duration: 6500,
-    })
-    return null
+  if (mode === "http-connect") {
+    if (!(await ensureCampusPool(context))) return null
+  } else {
+    await stopCampusPool()
   }
   // Sumber kebenaran config ada di campus\profiles (struktur repo):
   //   masque       -> profiles\home.json    (default repo: pool_size, passthrough, rotate ON)
