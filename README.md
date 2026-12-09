@@ -18,6 +18,7 @@ cd ngalir
 ```
 
 Tanpa git: **Code → Download ZIP**, ekstrak, klik dua kali `setup.cmd`.
+Repo privat, jadi minta akses dulu (Settings → Collaborators) sebelum clone.
 
 Yang dikerjakan `setup.ps1` dalam satu tarikan napas:
 

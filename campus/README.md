@@ -52,8 +52,8 @@ Kontrak runtime yang dipakai:
     legacy\                    script lama (campus-on/off, direct-mode, v4-watch) - tidak dipakai
 ```
 
-Autostart: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\UnlimitedCode-WiFi.cmd`
-menjalankan watcher saat logon (user-level, tanpa admin).
+Autostart: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\NGALIR-WiFi.cmd`
+(dibuat `setup.ps1`) menjalankan watcher saat logon (user-level, tanpa admin).
 
 ## Aturan yang diterapkan
 
