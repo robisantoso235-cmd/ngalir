@@ -1,0 +1,35 @@
+# Binaries
+/UnlimitedCode
+/unlimitedcode.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test / coverage / temp
+*.test
+*.out
+coverage.txt
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local state & secrets
+config.json
+control.token
+observer.json
+path-backup.json
+slot-*.json
+logs/
+dist/
+
+# NGALIR campus runtime state (credentials, tokens, logs)
+campus/warp/
+campus/logs/
+campus/backup-*/
+campus/manual.json
+campus/pool-status.json
+campus/ip-history.json
+campus/tools/warp*.json
+campus/tools/*.log
+campus/legacy/
