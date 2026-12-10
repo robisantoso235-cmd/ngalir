@@ -93,9 +93,13 @@ control API 127.0.0.1:42988: /health /status /rotate /event
 - **Keepalive 60 detik**: rotator mengecek tiap upstream dengan CONNECT
   sungguhan tiap 60 s, bukan 15 s — 4 device = 5.760 tunnel/hari, bukan 23.040.
   Deteksi tidak berkurang: device mati tetap terlihat dari request user + probe.
-- **Recycle hemat**: `-RecycleAfterMin 240` (4 jam) + `-RecycleMaxPerHour 4` +
-  `-BlacklistHoldMin 20`. Recycle 30 menit membuat 168 putaran/hari dan ~50%
+- **Recycle hemat, pulih cepat**: `-RecycleAfterMin 240` (4 jam) + `-RecycleMaxPerHour 4`
+  + `-BlacklistHoldMin 20`. Recycle 30 menit membuat 168 putaran/hari dan ~50%
   di antaranya dipicu prefix yang sama; hold 20 menit memutus roulette itu.
+  Cooldown free-limit (`/burn`) tetap di-recycle **segera** (di luar jatah), dan
+  saat kapasitas tinggal <=1 upstream jatah 4/jam dilewati supaya slot pulih
+  jadi cadangan. Kalau proxy enroll mati, `recycle.ps1` langsung pindah ke
+  koneksi langsung.
 - **Alarm `healthy=0`**: rotator mati, 0 device hidup, atau tidak ada upstream
   tersedia lebih dari `-AlertAfterSec 90` -> `campus\ALERT.txt`,
   `logs\alerts.log`, popup Windows (maks 1x/15 menit), dan snapshot

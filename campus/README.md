@@ -112,7 +112,9 @@ celah itu:
    sendiri dan tidak pernah habis di 4 IP awal. Batas global
    `-RecycleMaxPerHour 4` mencegah puluhan recycle/jam saat prefix terbakar
    berulang; slot yang dapat prefix burnt lagi ditahan `-BlacklistHoldMin 20`
-   menit (dipakai dulu) supaya tidak berputar-putar;
+   menit (dipakai dulu) supaya tidak berputar-putar. Pengecualian: kalau
+   kapasitas pool tinggal <=1 upstream, jatah 4/jam dilewati supaya slot bisa
+   pulih jadi cadangan; jatah berlaku lagi begitu kapasitas >1;
 7. `healthy=0` (rotator mati / 0 device hidup / tidak ada upstream tersedia)
    lebih lama dari `-AlertAfterSec` (90 s) -> alarm: `campus\ALERT.txt` (dibaca
    manusia), riwayat di `logs\alerts.log`, popup Windows maksimal 1x/15 menit,
@@ -160,6 +162,16 @@ jalur "device rusak" meminta slot yang sama, permintaan kedua digabung ke yang
 sedang jalan (dua enroll bersamaan saling menimpa `warp-N.json`). Job burn yang
 menunggu tidak dihitung timeout selama `recycle.ps1` slot itu masih hidup; batas
 totalnya 15 menit supaya job yang benar-benar macet tetap berakhir.
+
+Cooldown free-limit (`/burn`) bukan timer: rotator mengantrekan job, dan pada
+putaran berikutnya (<=5 s) slot korban langsung di-recycle - satu job per
+putaran, **di luar** jatah `-RecycleMaxPerHour`. Kalau `recycle.ps1` tidak bisa
+enroll lewat proxy (port 8899 hidup tapi tidak punya upstream yang keluar, mis.
+3 device mati dan satu-satunya device kena limit), enroll diulang **langsung
+tanpa proxy**. Kalau jatah 4/jam sudah habis sedangkan kapasitas tinggal <=1
+upstream, jatah dilewati supaya slot itu tetap lahir sebagai cadangan; jatah
+kembali normal begitu kapasitas >1. Pengaman churn tetap berlaku: satu slot satu
+recycle, `burnGuardSec` 180 s, dan `-BlacklistHoldMin 20` menit.
 
 Saat mulai, `pool-watch.ps1` membandingkan `id` di semua `warp\warp-N.json`.
 Dua slot dengan `id` sama berarti satu record WARP dipakai dua device: enroll

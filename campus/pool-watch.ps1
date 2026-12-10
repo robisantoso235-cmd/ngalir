@@ -305,6 +305,8 @@ $blacklistHold = @{}
 $alertSince = 0
 $alertLastPopup = 0
 $alertActive = $false
+$healthyNow = 0
+$budgetBypass = $false
 
 $saved = Read-Json $stateFile
 if ($saved) {
@@ -548,6 +550,20 @@ function Start-Recycle([int]$slot, [string]$proxy, [string]$reason) {
 # terulang bisa memicu puluhan recycle/jam (terukur 35 recycle dalam 1 jam).
 # Hitung dari waktu mulai; yang lebih tua dari 1 jam dibuang.
 function Test-RecycleBudget([int64]$epoch) {
+  # Kalau kapasitas pool tinggal <=1 upstream (mis. 3 device mati / burned),
+  # jatah 4/jam justru mengunci pemulihan: slot yang bisa jadi cadangan malah
+  # dibiarkan menunggu sampai satu jam. Dalam kondisi itu recycle pemulihan
+  # dilewatkan tanpa jatah; pengaman lain tetap jalan (satu slot satu recycle,
+  # burnGuard 180 s, BlacklistHoldMin 20 menit). Jatah kembali berlaku begitu
+  # kapasitas pulih di atas 1.
+  if ($healthyNow -le 1) {
+    if (-not $script:budgetBypass) {
+      $script:budgetBypass = $true
+      Write-Log ("recycle: kapasitas {0}/{1} - jatah {2}/jam dilewati sampai pulih" -f $healthyNow, $Devices, $RecycleMaxPerHour)
+    }
+    return $true
+  }
+  $script:budgetBypass = $false
   $cut = $epoch - 3600
   $script:recycleTimes = @($script:recycleTimes | Where-Object { [int64]$_ -ge $cut })
   return ($script:recycleTimes.Count -lt $RecycleMaxPerHour)
@@ -1033,6 +1049,11 @@ while ($true) {
   # --- 1. kondisi pool -----------------------------------------------------
   $usqueMap = Get-UsqueMap
   $rotatorUp = Test-Port $RotatorPort
+  # Kapasitas nyata (upstream yang tidak cooldown) dipakai untuk dua hal:
+  # alarm dan keputusan menjatah recycle. healthy bisa berkedip karena
+  # burn-thaw, jadi jangan dipakai sendirian sebagai syarat alarm.
+  $stPool = Get-RotatorState
+  $healthyNow = if ($stPool) { [int]$stPool.healthy } else { 0 }
   $livePorts = @()
   $deadSlots = @()
   $startingSlots = @()
@@ -1140,7 +1161,7 @@ while ($true) {
   # Tiga kondisi yang membuat OpenCode pasti gagal: rotator mati, tidak ada
   # device hidup, atau semua upstream sedang cooldown/burned. Dulu semuanya
   # hanya jadi baris log; sekarang jadi ALERT.txt + notifikasi + snapshot.
-  $stAlert = Get-RotatorState
+  $stAlert = $stPool
   $noCapacity = (-not $rotatorUp) -or ($livePorts.Count -eq 0) -or
     ($stAlert -and [int]$stAlert.healthy -le 0) -or (-not $stAlert)
   if ($noCapacity) {

@@ -397,6 +397,18 @@ foreach ($n in $targets) {
       if (-not $pair) { $lastErr = 'gagal generate kunci P-256 (node/genkey.js)'; Write-Bad $lastErr; break }
       Start-Sleep -Milliseconds 300
       $resp = Invoke-CfPatch $dev.id $dev.access_token $pair.public_key $proxy
+      # Proxy bisa "hidup" (port 8899 listen) tapi tidak punya satu pun upstream
+      # yang keluar - mis. tiga device mati dan satu-satunya device yang hidup
+      # baru saja kena free-limit. Tanpa fallback ini enroll gagal, job burn
+      # dianggap gagal, cooldown 600 s dipertahankan, dan tidak ada IP cadangan
+      # yang lahir. Jadi kalau proxy membalas 000/502/503/504, ulangi sekali
+      # lewat koneksi langsung (api.cloudflareclient.com biasanya terjangkau).
+      if ($proxy -ne 'direct' -and $resp.code -match '^(000|502|503|504)$') {
+        Write-Warn ("proxy {0} gagal (code {1}); enroll ulang lewat langsung" -f $proxy, $resp.code)
+        Write-Log ("device {0} enroll: proxy gagal code={1} -> fallback direct" -f $n, $resp.code)
+        $proxy = 'direct'
+        $resp = Invoke-CfPatch $dev.id $dev.access_token $pair.public_key $proxy
+      }
       $rotations++
       Write-Log ("device {0} enroll attempt={1} code={2}" -f $n, $attempt, $resp.code)
       if ($resp.code -eq '429') {
