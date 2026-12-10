@@ -161,6 +161,17 @@ type CampusDevice = { slot: number; prefix: string; ip: string; at: string }
 
 type CampusUpstream = { addr: string; ok: number; cooldown: boolean }
 
+// Antrean recycle pasca-/burn yang dilaporkan rotator di pool-status.json:
+// phase "pending" = job masih dikerjakan pool-watch, "failed" = recycle gagal
+// (cooldown 600 s tetap berjalan).
+type CampusBurnRecycle = {
+  addr: string
+  phase: "pending" | "failed"
+  reason: string
+  oldPrefix: string
+  newPrefix: string
+}
+
 type CampusState = {
   profile: string // home | campus | campus-fallback
   ssid: string
@@ -170,6 +181,7 @@ type CampusState = {
   burnt: number
   burntNext: number
   devices: CampusDevice[]
+  burnRecycles: CampusBurnRecycle[]
 }
 
 let campusCache: { at: number; value: CampusState } | null = null
@@ -235,6 +247,19 @@ function campusState(): CampusState {
     }
   }
 
+  const burnRecycles: CampusBurnRecycle[] = []
+  for (const b of Array.isArray(ps?.burned) ? ps.burned : []) {
+    const phase = String(b?.phase || "")
+    if (phase !== "pending" && phase !== "failed") continue
+    burnRecycles.push({
+      addr: String(b?.addr || ""),
+      phase,
+      reason: String(b?.reason || ""),
+      oldPrefix: String(b?.old_prefix || ""),
+      newPrefix: String(b?.new_prefix || ""),
+    })
+  }
+
   const mode = String(readConfigJSON()?.egress?.mode || "")
   const profile = String(st?.profile || (mode === "http-connect" ? "campus" : mode ? "home" : ""))
 
@@ -247,6 +272,7 @@ function campusState(): CampusState {
     burnt,
     burntNext,
     devices,
+    burnRecycles,
   }
   campusCache = { at: now, value }
   return value
@@ -1453,6 +1479,13 @@ function StatusDialog(props: { context: any; initialStatus: any }) {
     if (sec < 5400) return `${Math.round(sec / 60)}m`
     return `${Math.round(sec / 3600)}h`
   }
+  const burnPending = () => cs().burnRecycles.filter((b) => b.phase === "pending").length
+  const burnFailed = () => cs().burnRecycles.filter((b) => b.phase === "failed").length
+  const burnNote = () => {
+    const job = cs().burnRecycles.find((b) => b.phase === "failed")
+    if (job) return job.reason || "recycle gagal"
+    return cs().burnRecycles.length > 0 ? "kunci baru · IP baru" : "—"
+  }
 
   return (
     <box paddingLeft={3} paddingRight={3} paddingTop={1} paddingBottom={1} flexDirection="column" gap={1} width="100%">
@@ -1538,6 +1571,17 @@ function StatusDialog(props: { context: any; initialStatus: any }) {
                 : ""}
             </text>
           </box>
+          <Show when={campus()}>
+            <box flexDirection="row" justifyContent="space-between" width="100%">
+              <text fg={c().muted}>
+                {"Recycle    "}
+                <span style={{ fg: burnPending() > 0 ? c().warn : c().base }}>{`${burnPending()} pending`}</span>
+                {" · "}
+                <span style={{ fg: burnFailed() > 0 ? c().err : c().base }}>{`${burnFailed()} failed`}</span>
+              </text>
+              <text fg={burnFailed() > 0 ? c().err : c().muted}>{burnNote()}</text>
+            </box>
+          </Show>
         </box>
 
         <Show when={campus()}>

@@ -1,9 +1,9 @@
 #requires -Version 5.1
 <#
-  wifi-mode.ps1 - satu-satunya pengatur profil NGALIR menurut SSID.
+  wifi-mode.ps1 - satu-satunya pengatur profil UnlimitedCode menurut SSID.
 
-  Aturan (acuan: default config internal):
-    - wifi biasa  : profil "home" = persis config.example.json.
+  Aturan (satu sumber kebenaran: campus\profiles\*.json):
+    - wifi biasa  : profil "home" = default config.example.json apa adanya.
                     egress masque (pool QUIC/HTTP3 in-process), rotate ON,
                     limits 128/300/10, pool_size 2, passthrough ON.
     - SSID kampus : profil "campus" = egress http-connect -> rotator.js 8899.
@@ -253,11 +253,15 @@ function Start-Pool {
   $out = Join-Path $logDir 'pool-on.last.out'
   $err = Join-Path $logDir 'pool-on.last.err'
   Remove-Item $out, $err -Force
-  Write-Log "  pool-on.ps1 -Http2 -Devices $Devices (mulai)"
+  # -Quick: pool-on tidak menunggu verifikasi exit IP 3x45 s. Verifikasi tetap
+  # dilakukan di sini lewat Get-PoolState + Test-Egress, dan supervisor
+  # (pool-watch.ps1) yang menangani sisa heal. Tanpa -Quick, watcher SSID bisa
+  # tertahan menit-menitan dan bentrok dengan pool-watch.
+  Write-Log "  pool-on.ps1 -Http2 -Quick -Devices $Devices (mulai)"
   $p = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -PassThru `
-    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Http2', '-Devices', "$Devices") `
+    -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-Http2', '-Quick', '-Devices', "$Devices") `
     -RedirectStandardOutput $out -RedirectStandardError $err
-  $null = $p.WaitForExit(300000)
+  $null = $p.WaitForExit(120000)
   if (-not $p.HasExited) { try { $p.Kill() } catch {} }
   # ExitCode Start-Process kadang kosong walau proses sudah selesai; bukti yang
   # dipakai adalah state pool yang benar-benar listen dan memakai http2.

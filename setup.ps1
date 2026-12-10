@@ -3,9 +3,10 @@
   setup.ps1 - pasang NGALIR di laptop baru, satu perintah, tanpa setup manual.
 
   Contoh:
-    powershell -ExecutionPolicy Bypass -File .\setup.ps1
-    powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Mode campus
-    powershell -ExecutionPolicy Bypass -File .\setup.ps1 -DryRun
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1          # ikut SSID
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Campus  # paksa pool kampus
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Mode home  # paksa profil rumah
+    powershell -ExecutionPolicy Bypass -File .\setup.ps1 -DryRun  # lihat rencana
 
   Urutan kerja:
     1. binary          : pakai bin\unlimitedcode.exe bawaan repo (tanpa Go/gh)
@@ -15,8 +16,10 @@
     4. usque.exe       : unduh dari release publik kalau belum ada (khusus campus)
     5. config          : tulis config.json dari profiles\home.json kalau belum ada
     6. daemon          : nyalakan + tunggu /health hijau
-    7. reconcile       : pilih profil sesuai SSID (atau -Mode campus / -Mode home)
-    8. autostart       : watcher wifi jalan tiap login
+    7. reconcile       : pilih profil sesuai SSID (atau -Campus / -Mode campus|home)
+    8. autostart       : watcher wifi + penjaga pool jalan tiap login
+    9. watchers        : kedua watcher langsung dinyalakan sekarang (tanpa logout)
+   10. verifikasi      : request lewat 42987 harus keluar dengan IP publik
 
   Aman dijalankan ulang (repair): file identik dilewati, kredensial WARP,
   log, dan backup yang sudah ada tidak pernah ditimpa atau dihapus.
@@ -27,11 +30,16 @@ param(
   [ValidateSet('auto', 'release', 'source')][string]$From = 'auto',
   [string]$Binary = '',
   [ValidateSet('auto', 'campus', 'home')][string]$Mode = 'auto',
+  [switch]$Campus,
   [switch]$NoUsque,
   [switch]$NoAutostart,
+  [switch]$NoWatchers,
   [switch]$SkipReconcile,
   [switch]$DryRun
 )
+
+# -Campus = pintasan -Mode campus (dipakai di dokumentasi dan setup.cmd).
+if ($Campus) { $Mode = 'campus' }
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -188,6 +196,8 @@ $OverlayFiles = @(
   'pool-off.ps1'
   'pool-on.ps1'
   'pool-status.ps1'
+  'pool-watch.ps1'
+  'pool-watch.vbs'
   'recycle.ps1'
   'rotator.js'
   'wifi-mode.cmd'
@@ -314,26 +324,134 @@ function Invoke-Reconcile {
 function Install-Autostart {
   if (-not $IsWin) { return }
   $startup = [Environment]::GetFolderPath('Startup')
-  $cmd = Join-Path $startup 'NGALIR-WiFi.cmd'
-  Step "autostart watcher wifi di $startup"
+  $wifiCmd = Join-Path $startup 'NGALIR-WiFi.cmd'
+  $poolCmd = Join-Path $startup 'NGALIR-PoolWatch.cmd'
+  $vbs = Join-Path $CampusHome 'pool-watch.vbs'
+  Step "autostart watcher wifi + penjaga pool di $startup"
   if ($NoAutostart) { Warn 'dilewati (-NoAutostart)'; return }
-  $legacy = Join-Path $startup 'UnlimitedCode-WiFi.cmd'
   if ($DryRun) {
-    Invoke-Dry "tulis $cmd"
-    if (Test-Path -LiteralPath $legacy) { Invoke-Dry "hapus watcher lama $legacy" }
+    Invoke-Dry "tulis $wifiCmd"
+    Invoke-Dry "tulis $poolCmd (wscript $vbs, tanpa jendela)"
+    Invoke-Dry "hapus watcher lama UnlimitedCode-WiFi.cmd / UnlimitedCode-PoolWatch.cmd"
     return
   }
-  $body = @(
+  $wifiBody = @(
     '@echo off',
     'set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"',
     '"%PS%" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%LOCALAPPDATA%\UnlimitedCode\campus\wifi-mode.ps1"'
   ) -join "`r`n"
-  Set-Content -LiteralPath $cmd -Value $body -Encoding ASCII
-  if (Test-Path -LiteralPath $legacy) {
-    Remove-Item -LiteralPath $legacy -Force
-    Ok 'watcher lama dihapus (hindari dua watcher)'
+  Set-Content -LiteralPath $wifiCmd -Value $wifiBody -Encoding ASCII
+  Ok "watcher wifi: $wifiCmd"
+
+  # Launcher VBS menjalankan pool-watch.ps1 dengan window style 0 (tanpa
+  # jendela). Kalau vbs belum tersalin (overlay lama), pakai powershell -WindowStyle Hidden.
+  if (Test-Path -LiteralPath $vbs) {
+    $poolBody = @(
+      '@echo off',
+      'rem Penjaga pool: rotator/usque yang mati dinyalakan ulang, slot macet di-recycle.',
+      'start "" wscript.exe "%LOCALAPPDATA%\UnlimitedCode\campus\pool-watch.vbs"'
+    ) -join "`r`n"
+  } else {
+    Warn "pool-watch.vbs tidak ada di $vbs; memakai powershell hidden"
+    $poolBody = @(
+      '@echo off',
+      'start "" /min "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%LOCALAPPDATA%\UnlimitedCode\campus\pool-watch.ps1"'
+    ) -join "`r`n"
+  }
+  Set-Content -LiteralPath $poolCmd -Value $poolBody -Encoding ASCII
+  Ok "penjaga pool: $poolCmd"
+
+  # Nama lama dari versi sebelumnya bisa membuat dua watcher berebut config.
+  foreach ($name in @('UnlimitedCode-WiFi.cmd', 'UnlimitedCode-PoolWatch.cmd')) {
+    $old = Join-Path $startup $name
+    if (Test-Path -LiteralPath $old) {
+      Remove-Item -LiteralPath $old -Force
+      Ok "watcher lama dihapus: $name"
+    }
   }
   Ok 'terpasang'
+}
+
+# -------------------------------------------------------------- watchers ----
+
+function Get-Watchers {
+  try {
+    # wscript.exe ikut dicek: pool-watch.vbs adalah penjaga yang menjalankan
+    # pool-watch.ps1 dalam loop, jadi dia juga bukti supervisor sudah hidup.
+    return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='wscript.exe'" -ErrorAction Stop |
+      Where-Object { $_.CommandLine } | Select-Object ProcessId, CommandLine)
+  } catch { return @() }
+}
+
+# Autostart hanya berlaku saat logon berikutnya. Supaya "install lalu langsung
+# pakai" benar-benar jalan, kedua watcher dinyalakan sekarang juga - dengan
+# pengecekan supaya tidak ada dua instance yang berebut config.
+function Start-Watchers {
+  if (-not $IsWin) { return }
+  Step 'watcher langsung jalan'
+  if ($NoWatchers) { Warn 'dilewati (-NoWatchers)'; return }
+  $wifi = Join-Path $CampusHome 'wifi-mode.ps1'
+  $watch = Join-Path $CampusHome 'pool-watch.ps1'
+  $vbs = Join-Path $CampusHome 'pool-watch.vbs'
+  if ($DryRun) {
+    Invoke-Dry 'jalankan wifi-mode.ps1 (background) kalau belum jalan'
+    Invoke-Dry 'jalankan pool-watch.vbs (tanpa jendela) kalau belum jalan'
+    return
+  }
+  if (-not (Test-Path -LiteralPath $wifi)) { Warn 'wifi-mode.ps1 belum ada'; return }
+  $procs = Get-Watchers
+  $wifiRunning = @($procs | Where-Object { $_.CommandLine -match 'wifi-mode\.ps1' }).Count -gt 0
+  $poolRunning = @($procs | Where-Object { $_.CommandLine -match 'pool-watch\.(ps1|vbs)' }).Count -gt 0
+
+  if ($wifiRunning) {
+    Ok 'watcher wifi sudah jalan'
+  } else {
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $wifi
+    ) | Out-Null
+    Ok 'watcher wifi dijalankan'
+  }
+
+  if ($poolRunning) {
+    Ok 'penjaga pool sudah jalan'
+  } elseif (-not (Test-Path -LiteralPath $watch)) {
+    Warn 'pool-watch.ps1 belum ada: pool tidak dijaga otomatis'
+  } elseif (Test-Path -LiteralPath $vbs) {
+    Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') | Out-Null
+    Ok 'penjaga pool dijalankan (wscript, tanpa jendela)'
+  } else {
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $watch
+    ) | Out-Null
+    Ok 'penjaga pool dijalankan (powershell hidden)'
+  }
+  Start-Sleep -Milliseconds 800
+}
+
+# --------------------------------------------------------------- verifikasi --
+
+function Test-Egress {
+  param([int]$TimeoutSec = 20)
+  Step 'verifikasi jalur keluar'
+  if ($DryRun) { Invoke-Dry "GET https://www.cloudflare.com/cdn-cgi/trace lewat $Listen"; return }
+  try {
+    $trace = (Invoke-WebRequest -Uri 'https://www.cloudflare.com/cdn-cgi/trace' -Proxy $Listen `
+        -TimeoutSec $TimeoutSec -UseBasicParsing).Content
+    $ip = ''
+    $warp = ''
+    foreach ($line in ($trace -split "`n")) {
+      if ($line -match '^ip=(.+)$') { $ip = $Matches[1].Trim() }
+      if ($line -match '^warp=(.+)$') { $warp = $Matches[1].Trim() }
+    }
+    if ($ip) {
+      Ok ("keluar lewat {0}{1}" -f $ip, $(if ($warp) { " (warp=$warp)" } else { '' }))
+    } else {
+      Warn 'trace dijawab tapi tanpa baris ip= (proxy mungkin meneruskan apa adanya)'
+    }
+  } catch {
+    Warn "belum bisa keluar lewat proxy: $($_.Exception.Message)"
+    Info "cek dengan: powershell -File `"$CampusHome\diagnosa.ps1`""
+  }
 }
 
 # ---------------------------------------------------------------- report ----
@@ -372,7 +490,8 @@ function Show-Summary {
   Write-Host '  Siap dipakai.' -ForegroundColor Green
   Write-Host '  1. Restart OpenCode (plugin baru dibaca saat start).' -ForegroundColor Gray
   Write-Host '  2. Di OpenCode: /ngalir untuk menu, /ngalir-stats untuk statistik.' -ForegroundColor Gray
-  Write-Host '  3. Kalau pindah jaringan, watcher otomatis ganti profil.' -ForegroundColor Gray
+  Write-Host '  3. Watcher sudah jalan: pindah wifi / pool mati ditangani sendiri.' -ForegroundColor Gray
+  Write-Host '  4. Cek kapan saja: campus\CEK-KAMPUS.cmd atau campus\diagnosa.ps1.' -ForegroundColor Gray
 }
 
 # ------------------------------------------------------------------ main ----
@@ -412,4 +531,6 @@ Ensure-Usque
 Start-Daemon
 Invoke-Reconcile
 Install-Autostart
+Start-Watchers
+Test-Egress
 Show-Summary

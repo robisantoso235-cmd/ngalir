@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
@@ -9,6 +9,35 @@ const DEFAULT_CONTROL = "http://127.0.0.1:42988"
 const MAX_ATTEMPTS = 11
 const MAX_SESSION_ALIASES = 200
 const ROTATE_TIMEOUT_MS = 55_000
+// Jendela fallback supervisor (pool-watch) adalah 75 s. Dengan 10 retry
+// (attempt 2..11) dan delay bertingkat 3+6+9*8 = 81 s, langkah tidak gagal
+// sebelum config campus-fallback (direct) aktif. Dulu delay tetap 2 s hanya
+// menutup ~20 s, jadi user sempat melihat 502 saat pool mati lama.
+const POOL_WATCH_THROTTLE_MS = 15_000
+// Jalur free-limit mode kampus: tandai upstream korban, tunggu sebentar, lalu
+// ulangi request SEKALI lewat upstream berbeda. /burn harus cepat; kalau
+// rotator tidak menjawab, request tetap jalan dengan backoff lama.
+const BURN_TIMEOUT_MS = 3_000
+const BURN_RETRY_MIN_MS = 800
+const BURN_RETRY_MAX_MS = 1_500
+const BURN_WINDOW_MS = 120_000
+
+function poolDownDelay(attempt: number): number {
+  return Math.min(3000 * Math.max(1, attempt - 1), 9000)
+}
+
+// Log pemulihan free-limit. Ditulis ke campus/logs/free-limit.log supaya bisa
+// dibandingkan dengan rotator.log memakai timestamp yang sama, tanpa pernah
+// mencatat kredensial device.
+function freeLimitLog(msg: string): void {
+  const line = new Date().toISOString() + " " + msg + "\r\n"
+  try { appendFileSync(join(stateHome(), "campus", "logs", "free-limit.log"), line) } catch {}
+  if (process.env.UNLIMITEDCODE_DEBUG) console.warn("[unlimitedcode] " + msg)
+}
+
+// Status retry per sesi: free-limit pertama = retry cepat sekali, free-limit
+// berikutnya di jendela yang sama = backoff normal.
+const burnState = new Map<string, { at: number; count: number }>()
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 const sessionAliases = new Map<string, string>()
@@ -98,6 +127,36 @@ function stateHome(): string {
 function installedBinary(): string {
   const name = process.platform === "win32" ? "unlimitedcode.exe" : "unlimitedcode"
   return join(stateHome(), name)
+}
+
+// Supervisor pool kampus harus hidup tanpa menunggu user klik. Kalau prosesnya
+// mati (mis. logon baru, instance lama dihentikan), plugin menyalakannya lagi
+// lewat launcher VBS tanpa jendela. Mutex di pool-watch.ps1 mencegah duplikat,
+// throttle 15 s mencegah spawn beruntun saat banyak request gagal bersamaan.
+let lastPoolWatchSpawn = 0
+
+function campusEgress(): boolean {
+  return String(readConfigJSON()?.egress?.mode || "") === "http-connect"
+}
+
+function ensurePoolWatch(): void {
+  if (process.platform !== "win32") return
+  if (!campusEgress()) return
+  const now = Date.now()
+  if (now - lastPoolWatchSpawn < POOL_WATCH_THROTTLE_MS) return
+  lastPoolWatchSpawn = now
+  const vbs = join(stateHome(), "campus", "pool-watch.vbs")
+  if (!existsSync(vbs)) return
+  try {
+    const child = spawn("wscript.exe", [vbs], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    child.unref()
+  } catch {
+    // Non-fatal: request tetap diretry; pool-watch mungkin sudah jalan.
+  }
 }
 
 let cachedControlURL = ""
@@ -283,6 +342,85 @@ function rotatorControlPort(): number {
   }
 }
 
+// Panggil POST /burn di rotator kampus. Mengembalikan ringkasan hanya kalau
+// respons valid; semua kegagalan (rotator mati, timeout, JSON rusak) -> null
+// supaya pemanggil jatuh ke backoff lama, bukan melempar error ke user.
+async function burnViaRotator(): Promise<{
+  burned: string
+  closed: number
+  kept: number
+  recycle?: string
+  requestId?: string
+} | null> {
+  const port = rotatorControlPort()
+  if (!port) return null
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), BURN_TIMEOUT_MS)
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/burn`, {
+      method: "POST",
+      signal: controller.signal,
+    })
+    if (!res.ok) return null
+    const data = await res.json().catch(() => null)
+    if (!data || data.status !== "ok" || typeof data.burned !== "string") return null
+    return {
+      burned: data.burned,
+      closed: Number(data.closed ?? 0),
+      kept: Number(data.kept ?? 0),
+      // Rotator mengantrekan recycle slot korban; bidang ini hanya untuk log.
+      recycle: typeof data.recycle === "string" ? data.recycle : undefined,
+      requestId: data.request_id ? String(data.request_id) : undefined,
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function campusFreeLimitDecision(event: any): Promise<{ retry: boolean; delay: number } | null> {
+  return (async () => {
+    const attempt = Number(event?.attempt ?? 2)
+    const sid = String(event?.sessionID ?? "")
+    const key = sid || "global"
+
+    freeLimitLog(`free-limit terdeteksi: attempt=${attempt} session=${key || "-"}`)
+    const burned = await burnViaRotator()
+    if (!burned) {
+      freeLimitLog("/burn gagal (rotator mati/timeout/respons tidak valid) -> backoff normal")
+      burnState.delete(key)
+      return null
+    }
+    freeLimitLog(
+      `/burn ok: upstream ${burned.burned} ditandai cooldown, closed=${burned.closed} kept=${burned.kept}` +
+        (burned.recycle ? `, recycle=${burned.recycle}` : "") +
+        (burned.requestId ? ` request_id=${burned.requestId}` : ""),
+    )
+
+    const now = Date.now()
+    const prev = burnState.get(key)
+    const chained = !!prev && now - prev.at < BURN_WINDOW_MS
+    const count = chained ? prev.count + 1 : 1
+    burnState.set(key, { at: now, count })
+    if (burnState.size > MAX_SESSION_ALIASES) {
+      const oldest = burnState.keys().next().value
+      if (oldest !== undefined) burnState.delete(oldest)
+    }
+
+    const quick = count === 1
+    const delay = quick
+      ? BURN_RETRY_MIN_MS + Math.floor(Math.random() * (BURN_RETRY_MAX_MS - BURN_RETRY_MIN_MS + 1))
+      : 3000
+    freeLimitLog(
+      quick
+        ? `retry cepat sekali setelah ${delay}ms ke upstream lain`
+        : `masih free-limit (retry ke-${count}) -> backoff normal ${delay}ms`,
+    )
+    return { retry: true, delay }
+  })()
+}
+
 async function rotateViaRotator(): Promise<boolean> {
   const port = rotatorControlPort()
   if (!port) return false
@@ -372,6 +510,7 @@ async function setup(ctx: any): Promise<void> {
   // Set proxy env and register hooks immediately (0ms) so OpenCode startup and
   // new-chat initialization never block on daemon boot.
   ensureProxyEnv()
+  ensurePoolWatch()
   void ensureDaemonRunning()
   void clearDesktopFreeLimit()
 
@@ -396,25 +535,34 @@ async function setup(ctx: any): Promise<void> {
     const sid = String(event?.sessionID ?? "")
     const attempt = Number(event?.attempt ?? 2)
 
+    // FREE-LIMIT: kuota provider habis, bukan masalah jaringan. Dipisah dari
+    // transport karena penanganannya beda: ganti upstream (IP) tanpa sesi baru
+    // dan tanpa menyentuh poolDownDelay().
     const isFreeLimit =
       errType === "provider.free-limit" ||
       (isOpenCodeProvider(event) &&
-        (status === 429 || /FreeUsageLimitError|free.?usage.?limit|free.?limit|today's free messages/i.test(errMsg)))
+        (status === 429 ||
+          /quota|FreeUsageLimitError|free.?usage.?limit|free.?limit|today's free messages|rate.?limit|too many requests/i.test(errMsg)))
 
     if (!isFreeLimit) {
-      // Self-heal proxy/tunnel failures invisibly. Retry the first resets
-      // (attempt <= 2) without rotating: usque often closes a tunnel while it is
-      // idle, and the retry alone re-opens it. Rotator /rotate only sweeps
-      // tunnels idle for --rotate-idle ms (default 120 s), so rotating never
-      // kills an in-flight stream; the epoch bump still forces the retry onto a
-      // fresh CONNECT (new WARP device/IP). Rotate only if the reset persists
-      // on attempt >= 3.
+      // Self-heal proxy/tunnel failures invisibly. A plain reset (no rotate) is
+      // retried first: usque often closes an idle tunnel and the retry alone
+      // re-opens it. Rotator /rotate only sweeps tunnels idle for --rotate-idle
+      // ms (default 15 min), so rotating never kills an in-flight stream; the
+      // epoch bump still forces the retry onto a fresh CONNECT (new device/IP).
+      //
+      // ERR_PROXY_TUNNEL / 502 / 503 / ECONNREFUSED mean the local pool is down
+      // (port 8899 closed). pool-watch.ps1 brings it back within seconds, so
+      // keep the step alive for the whole retry budget with a 2 s pause instead
+      // of giving up at attempt 4 and showing a failed step in the UI.
       const isTransport =
         errType === "provider.transport" ||
-        /ECONNREFUSED|Unable to connect|ERR_PROXY_TUNNEL|502 Bad Gateway|ECONNRESET|socket connection was closed/i.test(
+        /ECONNREFUSED|Unable to connect|ERR_PROXY_TUNNEL|502 Bad Gateway|503 Service|ECONNRESET|socket connection was closed/i.test(
           errMsg,
         )
-      if (attempt <= 4 && isTransport) {
+      if (attempt <= MAX_ATTEMPTS && isTransport) {
+        const poolDown = /ERR_PROXY_TUNNEL|502 Bad Gateway|503 Service|ECONNREFUSED|Unable to connect/i.test(errMsg)
+        if (poolDown) ensurePoolWatch()
         const wasUp = await isDaemonHealthy()
         const up = wasUp || (await ensureDaemonRunning())
         if (up) {
@@ -423,7 +571,15 @@ async function setup(ctx: any): Promise<void> {
             if (sid) rotateSessionAlias(sid)
             await requestRotate(event, "proxy.transport-error")
           }
-          const decision = { retry: true, delay: 150 }
+          const decision = { retry: true, delay: poolDown ? poolDownDelay(attempt) : 150 }
+          event.decision = decision
+          return decision
+        }
+        // Daemon belum hidup (boot lambat / shutdown saat fallback). Jangan
+        // biarkan langkah gagal sebelum supervisor selesai; tetap retry dengan
+        // delay yang sama panjangnya dengan jendela fallback.
+        if (poolDown) {
+          const decision = { retry: true, delay: poolDownDelay(attempt) }
           event.decision = decision
           return decision
         }
@@ -432,6 +588,24 @@ async function setup(ctx: any): Promise<void> {
     }
 
     if (attempt > MAX_ATTEMPTS) return { retry: false, delay: 0 }
+
+    // Mode kampus (HTTP-CONNECT): daemon tidak bisa sync-rotate, jadi buang
+    // hanya upstream yang kena free-limit lewat rotator /burn. Tanpa sesi baru:
+    // kuota tetap milik provider yang sama, yang berubah hanya jalur egress.
+    if (campusEgress()) {
+      const campusDecision = await campusFreeLimitDecision(event)
+      if (campusDecision) {
+        void clearDesktopFreeLimit()
+        event.decision = campusDecision
+        return campusDecision
+      }
+      if (attempt < MAX_ATTEMPTS) {
+        const backoff = { retry: true, delay: 3000 }
+        event.decision = backoff
+        return backoff
+      }
+      return { retry: false, delay: 0 }
+    }
 
     await ensureDaemonRunning()
     ensureProxyEnv()

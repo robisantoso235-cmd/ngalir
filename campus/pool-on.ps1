@@ -142,7 +142,14 @@ function Invoke-UsqueRegister([string]$conf, [int]$timeoutSec = 30) {
 }
 function Start-UsqueDevice($dev) {
   $a = @('socks', '-c', $dev.Conf, '-p', "$($dev.Port)", '-b', '127.0.0.1', '--always-reconnect')
-  if ($Http2) { $a += '--http2' }
+  if ($Http2) {
+    # --http2 default-nya memakai SNI cloudflareaccess.com. Edge Cloudflare
+    # sekarang menyajikan sertifikat/kunci lain untuk SNI itu, jadi pin di
+    # endpoint_pub_key ditolak (x509: different public key). SNI consumer-masque
+    # masih memakai kunci yang di-pin dan tunnel tersambung normal.
+    $a += '--http2'
+    $a += @('-s', 'consumer-masque.cloudflareclient.com')
+  }
   $log = Join-Path $logDir ("usque-{0}.log" -f $dev.Index)
   $err = Join-Path $logDir ("usque-{0}.err" -f $dev.Index)
   Remove-Item $log, $err -Force
@@ -232,31 +239,42 @@ Write-Step ("{0} device siap (port {1}..{2})" -f $devList.Count, $ports[0], $por
 # Dulu semuanya distart sekaligus lalu hanya dihitung port yang listen, jadi device
 # yang gagal tidak terlihat alasannya dan pool tetap dianggap siap.
 Stop-OldPool
+# Start SEMUA device sekaligus, lalu tunggu port-nya bersamaan. Versi lama
+# menunggu 10 s per device secara berurutan: 4 device bisa 40 s lebih, dan
+# kalau satu device lambat seluruh pool ikut tertahan. Sekarang round 1
+# paralel ~12 s, round 2 hanya untuk device yang benar-benar gagal.
 $active = @()
-foreach ($dev in $devList) {
-  $listening = $false
-  for ($try = 0; $try -le 2; $try++) {
-    if ($try -gt 0) {
-      Write-Step ("device {0} port {1}: start ulang (retry {2}/2)" -f $dev.Index, $dev.Port, $try)
-      Stop-UsqueDevice $dev.Port
-      Start-Sleep -Milliseconds 400
-    }
+$remaining = @($devList)
+for ($round = 0; $round -le 1 -and $remaining.Count -gt 0; $round++) {
+  if ($round -gt 0) {
+    Write-Step ("{0} device belum listen -> start ulang (retry 1/1)" -f $remaining.Count)
+    Start-Sleep -Milliseconds 300
+  }
+  foreach ($dev in $remaining) {
+    if ($round -gt 0) { Stop-UsqueDevice $dev.Port }
     Start-UsqueDevice $dev
-    for ($t = 0; $t -lt 40; $t++) {
-      Start-Sleep -Milliseconds 250
-      if (Test-Port $dev.Port) { $listening = $true; break }
+  }
+  $deadline = [DateTime]::UtcNow.AddSeconds(12)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $notYet = @($remaining | Where-Object { -not (Test-Port $_.Port) })
+    if ($notYet.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $still = @()
+  foreach ($dev in $remaining) {
+    if (Test-Port $dev.Port) {
+      $active += $dev
+      Write-Step ("device {0} port {1}: listen" -f $dev.Index, $dev.Port)
+    } else {
+      $still += $dev
     }
-    if (-not $listening) {
-      Write-Step ("device {0} port {1}: TIDAK listen - {2}" -f $dev.Index, $dev.Port, (Get-UsqueReason $dev.Index))
-    } else { break }
   }
-  if ($listening) {
-    $active += $dev
-    Write-Step ("device {0} port {1}: listen" -f $dev.Index, $dev.Port)
-  } else {
-    Write-Host ("  device {0} port {1}: tetap gagal setelah 2 retry -> dikeluarkan dari upstream rotator" -f $dev.Index, $dev.Port) -ForegroundColor Yellow
-    Stop-UsqueDevice $dev.Port
-  }
+  $remaining = @($still)
+}
+foreach ($dev in $remaining) {
+  Write-Step ("device {0} port {1}: TIDAK listen - {2}" -f $dev.Index, $dev.Port, (Get-UsqueReason $dev.Index))
+  Write-Host ("  device {0} port {1}: tetap gagal setelah 2 putaran -> dikeluarkan dari upstream rotator" -f $dev.Index, $dev.Port) -ForegroundColor Yellow
+  Stop-UsqueDevice $dev.Port
 }
 if ($active.Count -eq 0) {
   Write-Host '  tidak ada port usque yang listen - cek campus\logs\usque-*.err' -ForegroundColor Red

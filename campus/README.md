@@ -36,6 +36,8 @@ Kontrak runtime yang dipakai:
     profiles\campus-fallback.json
     wifi-mode.ps1              SATU-SATUNYA pengatur: baca SSID -> terapkan profil -> verifikasi
     wifi-mode.cmd              watcher background (interval 15 s)
+    pool-watch.ps1             penjaga pool: heal rotator/usque, recycle slot, fallback
+    pool-watch.vbs             launcher tanpa jendela untuk pool-watch.ps1
     pool-on.ps1                nyalakan usque --http2 + rotator (tulis profil campus)
     pool-off.ps1               matikan pool, kembalikan profil home
     CEK-KAMPUS.cmd             menu manual
@@ -53,7 +55,8 @@ Kontrak runtime yang dipakai:
 ```
 
 Autostart: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\NGALIR-WiFi.cmd`
-(dibuat `setup.ps1`) menjalankan watcher saat logon (user-level, tanpa admin).
+dan `NGALIR-PoolWatch.cmd` (dibuat `setup.ps1`) menjalankan watcher saat logon
+(user-level, tanpa admin).
 
 ## Aturan yang diterapkan
 
@@ -76,6 +79,57 @@ Autostart: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\NGALIR-WiFi.
 Kalau pool kampus gagal start, switcher menulis `campus-fallback` (egress direct)
 supaya opencode tidak menggantung di rotator yang mati, lalu mencoba pool lagi
 setiap `PoolRetrySec` (default 180 s).
+
+## Penjaga pool: `pool-watch.ps1`
+
+`wifi-mode.ps1` hanya bertindak saat SSID berubah. Kalau rotator/usque mati di
+tengah sesi (pool-on kena timeout, recycle, device drop), daemon masih menunjuk
+`http-connect -> 127.0.0.1:8899` yang sudah tertutup, dan OpenCode menampilkan:
+
+```
+ERR_PROXY_TUNNEL: Proxy refused to open a tunnel: 502 Bad Gateway
+```
+
+`pool-watch.ps1` (interval 5 s, hanya aktif kalau profilnya kampus) menutup
+celah itu:
+
+1. rotator 8899 mati, device masih hidup -> rotator dinyalakan ulang (1-2 s);
+2. semua device mati -> `pool-on.ps1 -Http2 -NoRestart -Quick`;
+3. satu device mati -> start ulang device itu dengan kunci lama;
+3b. port hidup tapi tidak ada egress (probe tiap `-ProbeEverySec`, 2x gagal) ->
+   start ulang kunci lama; kalau `usque-N.err` memuat `different public key`,
+   `usque enroll` dijalankan lebih dulu (endpoint_pub_key basi), beri jeda
+   700 ms supaya config baru terbaca, baru device dinyalakan;
+4. device tetap mati setelah 2 percobaan -> `recycle.ps1 -Slot N`: kunci baru
+   di-enroll (kalau perlu `enroll -r` untuk regenerasi kunci), IP baru masuk ke
+   slot yang sama (jumlah device tetap 4);
+5. pool mati lebih dari `-FallbackAfterSec` (75 s) -> `campus-fallback` supaya
+   tidak ada 502, balik ke `campus` setelah pool sehat `-RecoverAfterSec` (20 s);
+6. tiap `-RecycleAfterMin` menit (default 30, `0` = mati) satu slot yang **tidak
+   sedang dipakai tunnel** di-recycle, jadi alamat keluar berganti sendiri dan
+   tidak pernah habis di 4 IP awal.
+
+Rotator juga tidak lagi menahan cooldown saat semua upstream gagal: cooldown
+dibersihkan sekali (maks tiap 5 s) sebelum menjawab 503, jadi device yang baru
+hidup langsung dipakai lagi.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\UnlimitedCode\campus\pool-watch.ps1"
+powershell ... -File pool-watch.ps1 -Once                  # satu putaran, untuk uji
+powershell ... -File pool-watch.ps1 -RecycleAfterMin 0     # tanpa recycle otomatis
+powershell ... -File pool-watch.ps1 -NoFallback            # jangan pernah pakai direct
+```
+
+Satu slot hanya boleh punya satu `recycle.ps1` berjalan: kalau jalur burn dan
+jalur "device rusak" meminta slot yang sama, permintaan kedua digabung ke yang
+sedang jalan (dua enroll bersamaan saling menimpa `warp-N.json`).
+
+`pool-watch.vbs` bukan cuma launcher: dia loop 15 detik dan menyalakan lagi
+`pool-watch.ps1` kalau supervisor itu berhenti (crash, dibunuh, atau belum jalan
+sesudah logon). Karena itu autostart `NGALIR-PoolWatch.cmd` cukup menjalankan
+VBS-nya; supervisor tidak bisa mati diam sampai logon berikutnya.
+
+Log: `campus\logs\pool-watch.log` (aksi heal + status tiap 60 s).
 
 ## Alur cepat
 
@@ -235,6 +289,22 @@ code/t: 200 1.910649s
 
 Di wifi biasa, QUIC/HTTP3 tetap dipakai (default repo) karena lebih cepat dan tetap
 memberi egress IPv6 unik per device saat pool kampus aktif.
+
+### SNI wajib untuk `--http2`
+
+Default `--http2` memakai SNI `cloudflareaccess.com`. Per 10 Des 2026 edge Cloudflare
+menyajikan sertifikat dengan kunci publik berbeda untuk SNI itu, sehingga pin
+`endpoint_pub_key` ditolak:
+
+```text
+x509: no valid chains built: remote endpoint has a different public key than what we trust in config.json
+```
+
+Karena itu semua peluncuran usque (`pool-on.ps1`, `pool-watch.ps1`, `recycle.ps1`)
+menambahkan `-s consumer-masque.cloudflareclient.com`; SNI tersebut masih memakai
+kunci yang di-pin dan tunnel tersambung normal. Kalau Cloudflare memutar kunci lagi,
+perbarui `endpoint_pub_key` di `warp\warp-N.json` (atau `usque enroll`), jangan hapus
+pin-nya.
 
 ## Bukti pengukuran
 

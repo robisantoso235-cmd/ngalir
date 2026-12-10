@@ -2,8 +2,8 @@
 <#
   recycle.ps1 - putar alamat satu device WARP TANPA mendaftar device baru.
 
-  Ini mengikuti jalur recycle di internal/masque/pool.go + client.go
-  (enrollNewKey): jumlah device tetap 4, tapi tiap device bisa ganti
+  Ini meniru jalur "recycle" repo unlimitedcode (internal/masque/pool.go +
+  client.go enrollNewKey): jumlah device tetap 4, tapi tiap device bisa ganti
   alamat berkali-kali karena Cloudflare mengikat alamat keluar ke KUNCI yang
   di-enroll, bukan ke akun. Langkahnya:
 
@@ -56,6 +56,7 @@ param(
   [switch]$KeepRunning,
   [switch]$Quic,
   [switch]$ListBurnt,
+  [string]$Reason = '',
   [switch]$Quiet
 )
 
@@ -211,7 +212,12 @@ function Stop-UsqueDevice([int]$port) {
 
 function Start-UsqueDevice([int]$index, [int]$port, [string]$conf) {
   $a = @('socks', '-c', $conf, '-p', "$port", '-b', '127.0.0.1', '--always-reconnect')
-  if (-not $Quic) { $a += '--http2' }
+  if (-not $Quic) {
+    # Sama seperti pool-on/pool-watch: --http2 butuh SNI consumer-masque supaya
+    # kunci server cocok dengan pin endpoint_pub_key.
+    $a += '--http2'
+    $a += @('-s', 'consumer-masque.cloudflareclient.com')
+  }
   $log = Join-Path $logDir ("usque-{0}.log" -f $index)
   $err = Join-Path $logDir ("usque-{0}.err" -f $index)
   Remove-Item $log, $err -Force
@@ -340,7 +346,8 @@ Write-Step ("slot: {0}" -f ($targets -join ', '))
 Write-Step ("jalur enroll: {0}" -f $proxy)
 if ($RestartOnly) { Write-Step 'mode: restart-only (tanpa PATCH /reg)' }
 if ($DryRun) { Write-Step 'mode: dry-run (tidak ada perubahan)' }
-Write-Log ("=== recycle start slot={0} proxy={1} restartOnly={2} dryRun={3}" -f ($targets -join ','), $proxy, $RestartOnly, $DryRun)
+Write-Log ("=== recycle start slot={0} proxy={1} restartOnly={2} dryRun={3} reason={4}" -f ($targets -join ','), $proxy, $RestartOnly, $DryRun, $(if ($Reason) { $Reason } else { '-' }))
+if ($Reason) { Write-Step ("alasan: {0}" -f $Reason) }
 
 $backupDir = Join-Path $here ("backup-recycle-$stamp")
 $failures = 0
@@ -498,7 +505,7 @@ foreach ($n in $targets) {
     Save-PrefixState $psn
     $how = if ($rotations -gt 0) { "enroll ${rotations}x" } else { 'restart-only' }
     Write-Ok ("device {0}: {1} -> {2} ({3})" -f $n, $(if ($oldPrefix) { $oldPrefix } else { '?' }), $newPrefix, $how)
-    Write-Log ("device {0} ok old={1} new={2} ip={3} enroll={4}" -f $n, $oldPrefix, $newPrefix, $newIp, $rotations)
+    Write-Log ("device {0} ok old={1} new={2} ip={3} enroll={4} reason={5}" -f $n, $oldPrefix, $newPrefix, $newIp, $rotations, $(if ($Reason) { $Reason } else { '-' }))
     $results += [pscustomobject]@{ Slot = $n; Old = $oldPrefix; New = $newPrefix; Ip = $newIp; Enrolls = $rotations }
   } else {
     $failures++

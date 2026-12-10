@@ -29,13 +29,16 @@ Yang dikerjakan `setup.ps1` dalam satu tarikan napas:
 5. buat `config.json` dari profil home kalau belum ada;
 6. nyalakan daemon dan tunggu `/health` hijau;
 7. cocokkan profil dengan SSID sekarang (rumah → MASQUE, `UNDIPConnect` → HTTP/2);
-8. pasang watcher wifi di Startup supaya pindah jaringan tertangani sendiri.
+8. pasang watcher wifi + penjaga pool di Startup (otomatis tiap login);
+9. **nyalakan kedua watcher sekarang juga**, tanpa perlu logout;
+10. verifikasi jalur keluar: request lewat `127.0.0.1:42987` harus dapat IP publik.
 
 Selesai itu **restart OpenCode sekali**, lalu `/ngalir`.
 
-Opsi: `-Mode campus|home` paksa profil, `-DryRun` lihat rencana tanpa mengubah,
-`-From source` build sendiri (butuh Go 1.25+), `-Binary <path>` pakai exe lain,
-`-NoUsque`, `-NoAutostart`, `-SkipReconcile`.
+Opsi: `-Campus` (pintasan `-Mode campus`), `-Mode campus|home` paksa profil,
+`-DryRun` lihat rencana tanpa mengubah, `-From source` build sendiri (butuh Go
+1.25+), `-Binary <path>` pakai exe lain, `-NoUsque`, `-NoAutostart`,
+`-NoWatchers`, `-SkipReconcile`.
 
 Aman diulang kapan saja (repair/update): file yang sudah sama dilewati, kredensial
 WARP, log, dan backup tidak pernah ditimpa.
@@ -73,6 +76,13 @@ control API 127.0.0.1:42988: /health /status /rotate /event
   rotasi dibatasi supaya tidak membanjiri Cloudflare.
 - **Recycle device**: ganti kunci P-256 pada record WARP yang sama
   (`PATCH /reg/{id}`) — jumlah device tetap, prefix `/64` baru langsung diukur.
+- **Burn upstream**: balasan free-limit menandai satu upstream cooldown 10 menit
+  (`POST /burn` di rotator). Hanya tunnel upstream itu yang ditutup; tunnel lain
+  yang sedang mengalir tetap hidup. Tanpa `?addr`, korban diambil dari tunnel
+  yang paling baru aktif.
+- **Supervisor tahan mati**: `pool-watch.vbs` menjalankan `pool-watch.ps1` dalam
+  loop 15 detik; kalau supervisor berhenti, dia dinyalakan lagi tanpa perlu
+  login ulang. Satu slot juga hanya boleh punya satu recycle berjalan.
 - **Profil per-SSID**: wifi biasa memakai MASQUE/QUIC; `UNDIPConnect` memakai
   HTTP/2 di atas TCP 443.
 - **Pin manual 30 menit**: pilihan profil dari UI ditulis ke `campus\manual.json`
@@ -93,6 +103,8 @@ plugin/
 campus/
   wifi-mode.ps1          reconcile SSID -> profil (satu-satunya otoritas)
   wifi-mode.cmd          watcher background (15 s)
+  pool-watch.ps1         penjaga pool: heal rotator/usque, recycle slot, fallback
+  pool-watch.vbs         launcher tanpa jendela untuk pool-watch.ps1
   pool-on.ps1            nyalakan usque --http2 + rotator 8899
   pool-off.ps1           matikan pool, kembali ke profil home
   recycle.ps1            enroll kunci P-256 baru tanpa menambah device
