@@ -63,7 +63,7 @@ const controlPort = Number(arg('control', '0'));
 // menunggu reconnect ~5 s. Tiap --keepalive detik rotator membuka CONNECT ringan
 // ke host di `allow` + satu HEAD, supaya tunnel tiap device tetap panas.
 // 0 = matikan. Kegagalan keepalive hanya dicatat, TIDAK memicu cooldown.
-const keepaliveSec = Number(arg('keepalive', '15'));
+const keepaliveSec = Number(arg('keepalive', '60'));
 const keepaliveTarget = arg('keepalive-target', 'www.cloudflare.com:443');
 // Ambang "tunnel dianggap menganggur" untuk /rotate. Tunnel yang masih punya
 // lalu lintas dua arah TIDAK ditutup: menutupnya memutus stream yang sedang

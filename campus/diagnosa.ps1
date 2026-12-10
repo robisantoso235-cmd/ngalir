@@ -71,6 +71,22 @@ Section '1. SSID dan profil yang seharusnya'
 $ssid = Get-Ssid
 Write-Host ("  SSID       : {0}" -f $(if ($ssid) { $ssid } else { '(tidak terbaca)' }))
 $want = if ($ssid -ieq 'UNDIPConnect') { 'campus' } else { 'home' }
+# Pin manual (campus\manual.json) menang atas SSID, dan wifi-mode memperpanjangnya
+# sendiri (sticky) selama config masih http-connect. Tanpa baris ini laporan
+# diagnosa bisa bilang "seharusnya home" padahal pool kampus memang dipakai.
+$pinPath = Join-Path $here 'manual.json'
+$pin = $null
+if (Test-Path $pinPath) {
+  try {
+    $pj = Get-Content $pinPath -Raw | ConvertFrom-Json
+    if ([int64]$pj.until -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { $pin = $pj }
+  } catch {}
+}
+if ($pin) {
+  $untilLocal = [DateTimeOffset]::FromUnixTimeSeconds([int64]$pin.until).LocalDateTime
+  Write-Host ("  pin manual : {0} s/d {1} (by {2})" -f $pin.profile, $untilLocal.ToString('HH:mm'), $(if ($pin.by) { $pin.by } else { 'manual' }))
+  $want = [string]$pin.profile
+}
 Write-Host ("  seharusnya : {0}" -f $want)
 Write-Host ("  state file : {0}" -f (Join-Path $here 'logs\wifi-mode.state.json'))
 if (Test-Path (Join-Path $here 'logs\wifi-mode.state.json')) {

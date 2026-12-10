@@ -98,16 +98,44 @@ celah itu:
 3. satu device mati -> start ulang device itu dengan kunci lama;
 3b. port hidup tapi tidak ada egress (probe tiap `-ProbeEverySec`, 2x gagal) ->
    start ulang kunci lama; kalau `usque-N.err` memuat `different public key`,
-   `usque enroll` dijalankan lebih dulu (endpoint_pub_key basi), beri jeda
-   700 ms supaya config baru terbaca, baru device dinyalakan;
+   `usque enroll` dijalankan lebih dulu (endpoint_pub_key basi) — **langsung
+   tanpa proxy**, proxy device lain hanya cadangan kalau jalur langsung
+   diblokir — beri jeda 700 ms supaya config baru terbaca, baru device
+   dinyalakan;
 4. device tetap mati setelah 2 percobaan -> `recycle.ps1 -Slot N`: kunci baru
    di-enroll (kalau perlu `enroll -r` untuk regenerasi kunci), IP baru masuk ke
    slot yang sama (jumlah device tetap 4);
 5. pool mati lebih dari `-FallbackAfterSec` (75 s) -> `campus-fallback` supaya
    tidak ada 502, balik ke `campus` setelah pool sehat `-RecoverAfterSec` (20 s);
-6. tiap `-RecycleAfterMin` menit (default 30, `0` = mati) satu slot yang **tidak
-   sedang dipakai tunnel** di-recycle, jadi alamat keluar berganti sendiri dan
-   tidak pernah habis di 4 IP awal.
+6. tiap `-RecycleAfterMin` menit (default 240 = 4 jam, `0` = mati) satu slot
+   yang **tidak sedang dipakai tunnel** di-recycle, jadi alamat keluar berganti
+   sendiri dan tidak pernah habis di 4 IP awal. Batas global
+   `-RecycleMaxPerHour 4` mencegah puluhan recycle/jam saat prefix terbakar
+   berulang; slot yang dapat prefix burnt lagi ditahan `-BlacklistHoldMin 20`
+   menit (dipakai dulu) supaya tidak berputar-putar;
+7. `healthy=0` (rotator mati / 0 device hidup / tidak ada upstream tersedia)
+   lebih lama dari `-AlertAfterSec` (90 s) -> alarm: `campus\ALERT.txt` (dibaca
+   manusia), riwayat di `logs\alerts.log`, popup Windows maksimal 1x/15 menit,
+   dan snapshot `logs\alert-snapshot-*.txt` dari `diagnosa.ps1`. `ALERT.txt`
+   dihapus sendiri begitu pool sehat lagi (dan baris "pool pulih" masuk log).
+   Popup dibatasi supaya tidak jadi spam; riwayat tetap lengkap di `alerts.log`.
+   Alarm hanya aktif untuk profil kampus — di profil home pool memang bukan
+   jalur trafik, jadi tidak ada yang perlu di alarmkan.
+
+Keepalive rotator sekarang 60 detik (dulu 15): tiap upstream dicek dengan
+CONNECT sungguhan ke `cloudflare.com`, jadi 4 device = 5.760 tunnel/hari, bukan
+23.040, tanpa kehilangan deteksi — device mati tetap terlihat dari request user
+dan probe egress 30 detik. Nilainya diatur `-KeepaliveSec` (pool-watch/pool-on)
+dan diteruskan ke `rotator.js` sebagai `--keepalive`.
+
+Kasus nyata 10 Des 2026: Cloudflare memutar kunci endpoint MASQUE dan keempat
+device langsung gagal dengan `different public key` (port tetap listen, jadi
+tampak hidup). Perbaikan lama meng-enroll lewat proxy device lain — dan karena
+semua device kena, proxy itu juga mati, enroll gagal, device berputar tanpa
+egress. Sekarang enroll dicoba **langsung** dulu (2 detik per slot, tanpa
+proxy), proxy hanya cadangan. Sesudah enroll ulang keempat slot keluar lagi
+dengan prefix baru (`2a09:bac1:34a0:38`, `2a09:bac5:3a31:137d`,
+`2a09:bac1:34e0:38`, `2a09:bac5:3a32:137d`, colo SIN).
 
 Rotator juga tidak lagi menahan cooldown saat semua upstream gagal: cooldown
 dibersihkan sekali (maks tiap 5 s) sebelum menjawab 503, jadi device yang baru
@@ -118,7 +146,14 @@ powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\UnlimitedCode\campus
 powershell ... -File pool-watch.ps1 -Once                  # satu putaran, untuk uji
 powershell ... -File pool-watch.ps1 -RecycleAfterMin 0     # tanpa recycle otomatis
 powershell ... -File pool-watch.ps1 -NoFallback            # jangan pernah pakai direct
+powershell ... -File pool-watch.ps1 -TestAlert             # uji ALERT.txt + popup + snapshot
+powershell ... -File pool-watch.ps1 -NoAlert               # alarm dimatikan
 ```
+
+`-TestAlert` hanya menulis alarm contoh lalu keluar: aman dijalankan saat
+supervisor aktif (mutex dilewati untuk mode ini). Saat pool sehat, supervisor
+menghapus `ALERT.txt` sisa uji pada putaran berikutnya; kalau supervisor sedang
+mati, hapus manual sebelum ditinggal.
 
 Satu slot hanya boleh punya satu `recycle.ps1` berjalan: kalau jalur burn dan
 jalur "device rusak" meminta slot yang sama, permintaan kedua digabung ke yang
@@ -132,10 +167,12 @@ dan `PATCH /reg` slot kedua akan dijawab `401 Not authorized`, lalu recycle
 berputar tanpa henti. Peringatannya masuk `logs\pool-watch.log` sebelum kerusakan
 terjadi, jadi id bisa dipulihkan dari `warp-N.json.bak-*` lebih dulu.
 
-`pool-watch.vbs` bukan cuma launcher: dia loop 15 detik dan menyalakan lagi
-`pool-watch.ps1` kalau supervisor itu berhenti (crash, dibunuh, atau belum jalan
-sesudah logon). Karena itu autostart `NGALIR-PoolWatch.cmd` cukup menjalankan
-VBS-nya; supervisor tidak bisa mati diam sampai logon berikutnya.
+`pool-watch.vbs` bukan cuma launcher: dia memeriksa tiap 15 detik dan
+menyalakan lagi `pool-watch.ps1` dalam 10 detik kalau supervisor itu berhenti
+(crash, dibunuh, atau belum jalan sesudah logon). Karena itu autostart
+`NGALIR-PoolWatch.cmd` cukup menjalankan VBS-nya; supervisor tidak bisa mati
+diam sampai logon berikutnya. Jeda 60 detik sebelumnya berarti pool bisa
+dibiarkan tanpa penjaga selama satu menit penuh setiap kali supervisor mati.
 
 Guard-nya sendiri juga dijaga: `pool-watch.vbs` mengambil kunci file
 `logs\pool-watch.vbs.lock` dan keluar kalau kunci sudah dipegang guard lain.
@@ -394,11 +431,17 @@ SSID. Saat tombol `Switch to ...` dipakai, TUI menulis `campus\manual.json`:
 { "profile": "home", "until": 1796820600, "by": "tui", "at": "2026-12-09T19:40:00+07:00" }
 ```
 
-`until` = Unix detik, TTL 30 menit. Selama pin berlaku, `wifi-mode.ps1` memakai
-`profile` pin di atas keputusan SSID; setelah lewat, file dihapus otomatis dan profil
-kembali mengikuti SSID. `Back to auto` (baris menu saat pin aktif), tombol `a` di
+`until` = Unix detik, TTL default 4 jam (240 menit). Selama pin berlaku,
+`wifi-mode.ps1` memakai `profile` pin di atas keputusan SSID. Kalau `until`
+lewat sementara `config.json` masih `http-connect` (pool kampus memang jalur
+trafik), watcher **memperpanjang sendiri 30 menit** dan menulis `"by": "sticky"`
+— pool tidak lagi dibongkar tiap 30 menit hanya karena timer pin habis. Kalau
+egress sudah bukan `http-connect`, pin dilepas dan profil kembali mengikuti
+SSID seperti dulu. `Back to auto` (baris menu saat pin aktif), tombol `a` di
 dialog detail, atau slash `/auto` menghapus pin lalu menjalankan
 `wifi-mode.ps1 -Once` supaya profil langsung berubah tanpa menunggu interval.
+`diagnosa.ps1` menampilkan pin aktif di bagian 1, jadi snapshot alarm tidak
+salah menyimpulkan "seharusnya home".
 
 ## Backup & rollback
 

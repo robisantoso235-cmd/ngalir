@@ -43,6 +43,10 @@ param(
   [int]$BasePort = 11001,
   [int]$RotatorPort = 8899,
   [int]$ControlPort = 8898,
+  # Keepalive = cek tiap upstream dengan CONNECT sungguhan ke cloudflare.com.
+  # 15 detik berarti 23.040 tunnel/hari untuk 4 device (15x trafik user), jadi
+  # default 60 detik: cukup untuk deteksi mati, seperempat beban WARP.
+  [int]$KeepaliveSec = 60,
   [switch]$Http2,
   [switch]$Quic,
   [switch]$NoRestart,
@@ -325,7 +329,7 @@ Write-Step ("device hidup: {0}/{1}" -f $devPorts.Count, $Devices)
 $spec = ($devPorts | ForEach-Object { "socks5://127.0.0.1:$_" }) -join ','
 Remove-Item $statusFile -Force
 Start-Process -FilePath 'node' `
-  -ArgumentList @($rotator, '--port', "$RotatorPort", '--control', "$ControlPort", '--upstreams', $spec, '--keepalive', '15', '--log', (Join-Path $logDir 'rotator.log'), '--status', $statusFile) `
+  -ArgumentList @($rotator, '--port', "$RotatorPort", '--control', "$ControlPort", '--upstreams', $spec, '--keepalive', "$KeepaliveSec", '--log', (Join-Path $logDir 'rotator.log'), '--status', $statusFile) `
   -WorkingDirectory $here -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $logDir 'rotator.out') `
   -RedirectStandardError (Join-Path $logDir 'rotator.err') | Out-Null

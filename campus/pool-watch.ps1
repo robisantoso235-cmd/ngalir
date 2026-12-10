@@ -54,21 +54,37 @@ param(
   [int]$FallbackAfterSec = 75,
   # 15 s sehat + tick 5 s = kembali ke campus <= 20 s setelah pool hidup.
   [int]$RecoverAfterSec = 15,
-  [int]$RecycleAfterMin = 30,
+  [int]$RecycleAfterMin = 240,
+  # Cek tiap upstream (CONNECT sungguhan ke cloudflare.com). 15 s = 23.040
+  # tunnel/hari untuk 4 device; 60 s memotongnya jadi 5.760 tanpa kehilangan
+  # deteksi: device yang mati tetap ketahuan dari request user dan probe.
+  [int]$KeepaliveSec = 60,
+  # Batas recycle per jam (semua slot). Tanpa ini, prefix terbakar bisa memicu
+  # puluhan recycle per jam; 4 cukup untuk memutar 4 slot sekali.
+  [int]$RecycleMaxPerHour = 4,
+  # Slot yang baru di-recycle tapi langsung dapat prefix terbakar lagi tidak
+  # langsung di-recycle ulang: pakai dulu sekian menit (putus roulette).
+  [int]$BlacklistHoldMin = 20,
+  # healthy=0 lebih lama dari ini -> tulis ALERT.txt + notifikasi + snapshot.
+  [int]$AlertAfterSec = 90,
   [int]$ProbeEverySec = 30,
   [int]$ProbeTimeoutSec = 8,
   [int]$WedgeRestarts = 2,
   [switch]$Once,
   [switch]$NoFallback,
   [switch]$NoRecycle,
+  [switch]$NoAlert,
+  [switch]$TestAlert,
   [switch]$Quiet
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
 
 # Satu instance saja. Kalau sudah ada yang jalan, keluar diam-diam.
+# -TestAlert hanya menulis alarm lalu keluar, jadi boleh jalan berdampingan
+# dengan supervisor yang sedang aktif.
 $mutex = New-Object System.Threading.Mutex($false, 'Local\NGALIR-PoolWatch')
-if (-not $mutex.WaitOne(0)) {
+if (-not $TestAlert -and -not $mutex.WaitOne(0)) {
   if (-not $Quiet) { Write-Host 'pool-watch: sudah ada instance lain' }
   exit 0
 }
@@ -86,6 +102,8 @@ $stateFile = Join-Path $here 'pool-watch-state.json'
 $cfgPath = Join-Path $ucHome 'config.json'
 $exe = Join-Path $ucHome 'unlimitedcode.exe'
 $pinPath = Join-Path $here 'manual.json'
+$alertFile = Join-Path $here 'ALERT.txt'
+$alertLog = Join-Path $logDir 'alerts.log'
 $fallbackProfile = Join-Path $here 'profiles\campus-fallback.json'
 $proxyUrl = 'http://127.0.0.1:42987'
 $exePath = Join-Path $here 'recycle.ps1'
@@ -280,6 +298,13 @@ $lastProbe = @{}
 $fallbackActive = $false
 $noPortTicks = 0
 $rotatorAt = 0
+# Riwayat mulai recycle (epoch) untuk batas RecycleMaxPerHour, dan hold per
+# slot supaya slot yang langsung dapat prefix terbakar tidak di-recycle berulang.
+$recycleTimes = @()
+$blacklistHold = @{}
+$alertSince = 0
+$alertLastPopup = 0
+$alertActive = $false
 
 $saved = Read-Json $stateFile
 if ($saved) {
@@ -295,6 +320,8 @@ if ($saved) {
   if ($saved.lastProbe) { foreach ($p in $saved.lastProbe.PSObject.Properties) { $lastProbe[[int]$p.Name] = [int64]$p.Value } }
   if ($saved.noPortTicks) { $noPortTicks = [int]$saved.noPortTicks }
   if ($saved.rotatorAt) { $rotatorAt = [int64]$saved.rotatorAt }
+  if ($saved.recycleTimes) { $recycleTimes = @($saved.recycleTimes | ForEach-Object { [int64]$_ }) }
+  if ($saved.blacklistHold) { foreach ($p in $saved.blacklistHold.PSObject.Properties) { $blacklistHold[[int]$p.Name] = [int64]$p.Value } }
 }
 
 # ConvertTo-Json di PowerShell 5.1 menolak hashtable yang key-nya bukan string,
@@ -317,6 +344,8 @@ function Save-State {
     lastProbe   = Convert-StringKeyMap $lastProbe
     noPortTicks = Convert-StringKeyMap $noPortTicks
     rotatorAt   = $rotatorAt
+    recycleTimes = @($recycleTimes)
+    blacklistHold = Convert-StringKeyMap $blacklistHold
   }
   $tmp = $stateFile + '.tmp'
   try {
@@ -388,32 +417,41 @@ function Start-Slot([int]$slot, [string]$why, [hashtable]$map) {
     $keyErr = $false
     foreach ($ln in $tail) { if ($ln -match 'different public key') { $keyErr = $true; break } }
     if ($keyErr) {
-      $repairProxy = ''
-      if ($livePorts -and $livePorts.Count -gt 0) { $repairProxy = 'socks5://127.0.0.1:' + $livePorts[0] }
-      elseif ((Get-Egress).mode -ne 'http-connect' -and (Test-Port 42987)) { $repairProxy = 'http://127.0.0.1:42987' }
-      if ($repairProxy) {
+      # Urutan percobaan: LANGSUNG dulu, baru lewat device lain. Enroll hanya
+      # butuh HTTPS ke api.cloudflareclient.com, dan saat semua device kena
+      # kunci basi tidak ada satu pun proxy yang bisa dipakai - itulah yang
+      # membuat perbaikan lama gagal ("enroll ulang tidak selesai/gagal") dan
+      # device berputar tanpa egress. Proxy tetap dicoba kalau jaringan kampus
+      # memblokir jalur langsung.
+      $targets = @('')
+      if ($livePorts -and $livePorts.Count -gt 0) { $targets += ('socks5://127.0.0.1:' + $livePorts[0]) }
+      foreach ($repairProxy in $targets) {
+        $label = if ($repairProxy) { $repairProxy } else { 'langsung' }
         $oldHttps = $env:HTTPS_PROXY
         $oldHttp = $env:HTTP_PROXY
-        $env:HTTPS_PROXY = $repairProxy
-        $env:HTTP_PROXY = $repairProxy
+        if ($repairProxy) { $env:HTTPS_PROXY = $repairProxy; $env:HTTP_PROXY = $repairProxy }
+        else { $env:HTTPS_PROXY = ''; $env:HTTP_PROXY = '' }
+        $enrolled = $false
         try {
           $ep = Start-Process -FilePath $usque -ArgumentList @('enroll', '-c', $conf) -WorkingDirectory $tools -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $logDir ("enroll-{0}.out" -f $slot)) `
             -RedirectStandardError (Join-Path $logDir ("enroll-{0}.err" -f $slot))
-          if ($ep.WaitForExit(8000) -and $ep.ExitCode -eq 0) {
-            Write-Log ("device {0}: endpoint_pub_key basi -> enroll ulang OK (proxy={1})" -f $slot, $repairProxy)
+          if ($ep.WaitForExit(15000) -and $ep.ExitCode -eq 0) {
+            $enrolled = $true
+            Write-Log ("device {0}: endpoint_pub_key basi -> enroll ulang OK ({1})" -f $slot, $label)
             # Beri waktu flush file config sebelum proses usque membaca ulang;
             # start tepat pada detik yang sama bisa memakai endpoint_pub_key lama.
             Start-Sleep -Milliseconds 700
           } else {
             if (-not $ep.HasExited) { try { $ep.Kill() } catch {} }
-            Write-Log ("device {0}: enroll ulang tidak selesai/gagal (proxy={1}) - lanjut start device" -f $slot, $repairProxy)
+            Write-Log ("device {0}: enroll ulang gagal ({1}) - coba jalur lain" -f $slot, $label)
           }
         } catch {
-          Write-Log ("device {0}: enroll ulang error: {1}" -f $slot, $_.Exception.Message)
+          Write-Log ("device {0}: enroll ulang error ({1}): {2}" -f $slot, $label, $_.Exception.Message)
         }
         $env:HTTPS_PROXY = $oldHttps
         $env:HTTP_PROXY = $oldHttp
+        if ($enrolled) { break }
       }
     }
   }
@@ -463,7 +501,7 @@ function Start-Rotator([int[]]$ports, [switch]$Force) {
   Start-Process -FilePath 'node' `
     -ArgumentList @(
       $rotator, '--port', "$RotatorPort", '--control', "$ControlPort",
-      '--upstreams', $spec, '--keepalive', '15', '--active-ms', '120000',
+      '--upstreams', $spec, '--keepalive', "$KeepaliveSec", '--active-ms', '120000',
       '--log', (Join-Path $logDir 'rotator.log'), '--status', $statusFile
     ) `
     -WorkingDirectory $here -WindowStyle Hidden `
@@ -504,6 +542,19 @@ function Start-Recycle([int]$slot, [string]$proxy, [string]$reason) {
     -RedirectStandardOutput (Join-Path $logDir ("recycle-slot{0}.out" -f $slot)) `
     -RedirectStandardError (Join-Path $logDir ("recycle-slot{0}.err" -f $slot)) | Out-Null
   return $true
+}
+
+# Batas recycle per jam (semua slot). Tanpa ini, prefix terbakar yang terus
+# terulang bisa memicu puluhan recycle/jam (terukur 35 recycle dalam 1 jam).
+# Hitung dari waktu mulai; yang lebih tua dari 1 jam dibuang.
+function Test-RecycleBudget([int64]$epoch) {
+  $cut = $epoch - 3600
+  $script:recycleTimes = @($script:recycleTimes | Where-Object { [int64]$_ -ge $cut })
+  return ($script:recycleTimes.Count -lt $RecycleMaxPerHour)
+}
+
+function Note-Recycle([int64]$epoch) {
+  $script:recycleTimes += [int64]$epoch
 }
 
 # ---------------------------------------------------------------------------
@@ -884,6 +935,55 @@ function Step-BurnJob($job, [int64]$epoch) {
 }
 
 # ---------------------------------------------------------------------------
+# alarm: healthy=0 lebih lama dari AlertAfterSec
+# ---------------------------------------------------------------------------
+# Sebelum ini kegagalan hanya ditulis ke log; 12:53 penjaga sempat mati dan 3
+# device diam 17 menit tanpa ada yang tahu. Alarm ini yang menutup celah itu:
+# ALERT.txt (dibaca manusia), alerts.log, snapshot diagnosa, dan popup Windows
+# maksimal sekali per 15 menit supaya tidak jadi spam.
+function Raise-Alert([string]$detail, [int64]$epoch) {
+  $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+  $msg = "pool kampus tanpa device sehat - $detail"
+  try { [System.IO.File]::WriteAllText($alertFile, ($stamp + ' ' + $msg + "`r`n"), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+  try { [System.IO.File]::AppendAllText($alertLog, ($stamp + ' ' + $msg + "`r`n"), (New-Object System.Text.UTF8Encoding($false))) } catch {}
+  Write-Log ('ALERT: ' + $msg)
+  if ($NoAlert) { return }
+  if (($epoch - $alertLastPopup) -lt 900) { return }
+  $script:alertLastPopup = $epoch
+  $title = 'NGALIR: pool kampus mati'
+  $body = (($detail -replace "'", '') + '. Cek campus\\diagnosa.ps1')
+  try {
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-Command',
+      "(New-Object -ComObject Wscript.Shell).Popup('$body', 10, '$title', 48) | Out-Null"
+    ) | Out-Null
+  } catch {}
+  try {
+    $snap = Join-Path $logDir ('alert-snapshot-{0}.txt' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'diagnosa.ps1')
+    ) -RedirectStandardOutput $snap -RedirectStandardError ($snap + '.err') | Out-Null
+  } catch {}
+}
+
+function Clear-Alert {
+  if ($alertActive) { Write-Log 'ALERT: pool pulih - device sehat lagi' }
+  elseif (Test-Path $alertFile) { Write-Log 'ALERT: sisa ALERT.txt lama dihapus (pool sehat)' }
+  Remove-Item $alertFile -Force -ErrorAction SilentlyContinue
+}
+
+# Uji jalur alarm tanpa menunggu pool benar-benar mati: dipakai setelah install
+# untuk memastikan popup, ALERT.txt, alerts.log, dan snapshot diagnosa bekerja.
+if ($TestAlert) {
+  Write-Log 'UJI ALARM: memicu Raise-Alert secara manual (bukan kondisi nyata)'
+  Raise-Alert 'UJI ALARM (manual -TestAlert): popup, ALERT.txt, alerts.log, snapshot' ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+  Write-Log ("UJI ALARM: file ditulis ke {0}" -f $alertFile)
+  if (Test-Path $alertFile) { Get-Content $alertFile | ForEach-Object { Write-Log ('  ' + $_) } }
+  if (Test-Path $alertLog) { Write-Log ("UJI ALARM: alerts.log ada ({0} baris)" -f @(Get-Content $alertLog).Count) }
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
 # state loop
 # ---------------------------------------------------------------------------
 $burnJob = $null
@@ -910,6 +1010,10 @@ while ($true) {
     # Profil home (masque/direct): pool bukan jalur trafik, jangan sentuh apa pun.
     $downSince = $null
     $recoverSince = $null
+    # Sisa alarm dari sesi kampus tidak boleh menyesatkan saat profil home.
+    if ($alertActive -or (Test-Path $alertFile)) { Clear-Alert }
+    $alertActive = $false
+    $alertSince = 0
     if ($fallbackActive) {
       $fallbackActive = $false
       Save-State
@@ -1032,6 +1136,27 @@ while ($true) {
     $healthySince = 0
   }
 
+  # --- 3b. alarm: tidak ada kapasitas sama sekali --------------------------
+  # Tiga kondisi yang membuat OpenCode pasti gagal: rotator mati, tidak ada
+  # device hidup, atau semua upstream sedang cooldown/burned. Dulu semuanya
+  # hanya jadi baris log; sekarang jadi ALERT.txt + notifikasi + snapshot.
+  $stAlert = Get-RotatorState
+  $noCapacity = (-not $rotatorUp) -or ($livePorts.Count -eq 0) -or
+    ($stAlert -and [int]$stAlert.healthy -le 0) -or (-not $stAlert)
+  if ($noCapacity) {
+    if (-not $alertSince) { $alertSince = $epoch }
+    if (-not $alertActive -and ($epoch - $alertSince) -ge $AlertAfterSec) {
+      $alertActive = $true
+      Raise-Alert ("rotator={0}, device={1}/{2}, upstream tersedia={3}, selama {4:N0} s" -f `
+          $(if ($rotatorUp) { 'up' } else { 'DOWN' }), $livePorts.Count, $Devices, `
+          $(if ($stAlert) { $stAlert.healthy } else { '-' }), ($epoch - $alertSince)) $epoch
+    }
+  } else {
+    $alertSince = 0
+    if ($alertActive -or (Test-Path $alertFile)) { Clear-Alert }
+    $alertActive = $false
+  }
+
   # --- 4. probe egress device (IPv4 / prefix sama / blacklist) -------------
   if ($poolHealthy -and -not $fallbackActive) {
     $burnt = Get-BurntSet
@@ -1056,8 +1181,12 @@ while ($true) {
             } else {
               $tries[$s] = 0
               $proxy = "http://127.0.0.1:$RotatorPort"
-              Start-Recycle $s $proxy 'no-egress'
-              Write-Log ("device {0}: tetap tidak keluar -> recycle kunci baru (alasan: no-egress)" -f $s)
+              if (Test-RecycleBudget $epoch) {
+                if (Start-Recycle $s $proxy 'no-egress') { Note-Recycle $epoch }
+                Write-Log ("device {0}: tetap tidak keluar -> recycle kunci baru (alasan: no-egress)" -f $s)
+              } else {
+                Write-Log ("device {0}: tetap tidak keluar, tapi batas {1}/jam tercapai - tunggu putaran berikut" -f $s, $RecycleMaxPerHour)
+              }
             }
           }
         } else {
@@ -1074,11 +1203,24 @@ while ($true) {
           }
           $prefixes[$s] = [pscustomobject]@{ prefix = $prefix; ip = $res.ip; at = ([DateTime]::UtcNow.ToString('o')) }
           if ($reason) {
-            $slotLast[$s] = $epoch
-            $tries[$s] = 0
-            $proxy = "http://127.0.0.1:$RotatorPort"
-            Start-Recycle $s $proxy $reason
-            Write-Log ("device {0} rusak: keluar {1} ({2}) -> recycle slot {0}" -f $s, $res.ip, $reason)
+            # Prefix burnt yang didapat tepat setelah recycle = roulette: coba
+            # sekali, lalu pakai dulu BlacklistHoldMin menit daripada berputar.
+            $holdUntil = 0
+            if ($blacklistHold.ContainsKey($s)) { $holdUntil = [int64]$blacklistHold[$s] }
+            if ($reason -eq 'prefix-blacklist' -and $epoch -lt $holdUntil) {
+              Write-Log ("device {0}: prefix {1} burnt lagi, hold s/d {2} - dipakai dulu" -f `
+                  $s, $prefix, ([DateTimeOffset]::FromUnixTimeSeconds($holdUntil).LocalDateTime.ToString('HH:mm')))
+            } elseif (-not (Test-RecycleBudget $epoch)) {
+              Write-Log ("device {0}: perlu recycle ({1}) tapi batas {2}/jam tercapai - lewati putaran ini" -f `
+                  $s, $reason, $RecycleMaxPerHour)
+            } else {
+              $slotLast[$s] = $epoch
+              $tries[$s] = 0
+              $proxy = "http://127.0.0.1:$RotatorPort"
+              if (Start-Recycle $s $proxy $reason) { Note-Recycle $epoch }
+              if ($reason -eq 'prefix-blacklist') { $blacklistHold[$s] = $epoch + ($BlacklistHoldMin * 60) }
+              Write-Log ("device {0} rusak: keluar {1} ({2}) -> recycle slot {0}" -f $s, $res.ip, $reason)
+            }
           }
         }
       } elseif (-not $probePending.ContainsKey($s)) {
@@ -1165,10 +1307,15 @@ while ($true) {
         if ($prop) { $inflight2 = [int]$prop.Value }
       }
       if ($inflight2 -eq 0) {
-        $slotLast[$candidate] = $epoch
-        Start-Recycle $candidate "http://127.0.0.1:$RotatorPort" ("idle-{0}min" -f [int]$candidateAge)
-        $howLong = if ($candidateAge -ge 100000) { 'belum pernah di-recycle' } else { ('menganggur {0:N0} menit' -f $candidateAge) }
-        Write-Log ("recycle otomatis: slot {0} {1} -> kunci baru + IP baru masuk slot {0}" -f $candidate, $howLong)
+        if (-not (Test-RecycleBudget $epoch)) {
+          Write-Log ("recycle otomatis: slot {0} sudah {1:N0} menit, tapi batas {2}/jam tercapai - tunggu" -f `
+              $candidate, $candidateAge, $RecycleMaxPerHour)
+        } else {
+          $slotLast[$candidate] = $epoch
+          if (Start-Recycle $candidate "http://127.0.0.1:$RotatorPort" ("idle-{0}min" -f [int]$candidateAge)) { Note-Recycle $epoch }
+          $howLong = if ($candidateAge -ge 100000) { 'belum pernah di-recycle' } else { ('menganggur {0:N0} menit' -f $candidateAge) }
+          Write-Log ("recycle otomatis: slot {0} {1} -> kunci baru + IP baru masuk slot {0}" -f $candidate, $howLong)
+        }
       }
     }
   }

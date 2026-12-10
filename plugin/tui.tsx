@@ -290,7 +290,10 @@ function readManualPin(): ManualPin | null {
   return { profile: String(doc.profile), until }
 }
 
-function writeManualPin(profile: string, minutes = 30): void {
+// Default 4 jam: pin adalah alat untuk MEMAKSA profil, bukan timer yang
+// membongkar pool. wifi-mode.ps1 juga memperpanjang sendiri (sticky) selama
+// pool sehat, jadi nilai ini hanya batas atas pilihan manual.
+function writeManualPin(profile: string, minutes = 240): void {
   try {
     const until = Math.floor(Date.now() / 1000) + Math.max(1, minutes) * 60
     writeFileSync(
@@ -1053,7 +1056,8 @@ async function doSwitchEgress(context: any, mode: "masque" | "http-connect"): Pr
     )
     writeFileSync(join(stateHome(), "config.json"), JSON.stringify(nextConfig, null, 4) + "\n", "utf8")
     // Watcher reconcile tiap 15 detik dan akan menimpa pilihan ini dengan
-    // profil SSID. Pin 30 menit (campus\manual.json) membuat pilihan menang.
+    // profil SSID. Pin manual (campus\manual.json, default 4 jam) membuat
+    // pilihan menang; wifi-mode memperpanjangnya sendiri selama pool sehat.
     writeManualPin(profileName)
   } catch (e: any) {
     context.ui.toast.show({

@@ -316,6 +316,31 @@ function Read-Pin {
     $j = Get-Content $pinFile -Raw | ConvertFrom-Json
     $until = [int64]$j.until
     if ($until -gt 0 -and $until -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {
+      # Sticky: pin hanya alat untuk MEMAKSA pilihan, bukan untuk MEMATIKAN pool.
+      # Kalau pool kampus memang sedang jalan dan sehat, perpanjang sendiri -
+      # jangan bongkar pool tiap 30 menit hanya karena SSID bernama lain.
+      # Kalau pool mati/rotator tidak menjawab, perilaku lama tetap berlaku:
+      # pin dilepas dan profil kembali mengikuti SSID.
+      $sticky = $false
+      if ($Mode -eq 'auto' -and $j.profile -like 'campus*') {
+        # Patokan: config yang sedang dipakai. Kalau egress = http-connect,
+        # pool kampus memang jalur trafik sekarang - jangan dibongkar hanya
+        # karena timer pin habis. (Pool-watch sendiri yang menurunkan profil
+        # ke campus-fallback/direct kalau pool benar-benar mati.)
+        try {
+          if (Test-Path $cfgPath) {
+            $cfgNow = Read-JsonFile $cfgPath
+            $sticky = ($cfgNow.egress.mode -eq 'http-connect')
+          }
+        } catch {}
+      }
+      if ($sticky) {
+        $untilBaru = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 1800
+        $doc = [ordered]@{ profile = [string]$j.profile; until = $untilBaru; by = 'sticky'; at = (Get-Date).ToString('o') }
+        [System.IO.File]::WriteAllText($pinFile, ($doc | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Log ('  pin {0} habis tapi pool sehat - diperpanjang 30 menit (sticky)' -f $j.profile)
+        return [pscustomobject]@{ profile = [string]$j.profile; until = $untilBaru; by = 'sticky' }
+      }
       Remove-Item $pinFile -Force
       Write-Log ('  pin manual {0} kedaluwarsa - kembali mengikuti SSID' -f $j.profile)
       return $null

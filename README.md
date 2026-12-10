@@ -80,13 +80,27 @@ control API 127.0.0.1:42988: /health /status /rotate /event
   (`POST /burn` di rotator). Hanya tunnel upstream itu yang ditutup; tunnel lain
   yang sedang mengalir tetap hidup. Tanpa `?addr`, korban diambil dari tunnel
   yang paling baru aktif.
-- **Supervisor tahan mati**: `pool-watch.vbs` menjalankan `pool-watch.ps1` dalam
-  loop 15 detik; kalau supervisor berhenti, dia dinyalakan lagi tanpa perlu
-  login ulang. Satu slot juga hanya boleh punya satu recycle berjalan.
+- **Supervisor tahan mati**: `pool-watch.vbs` memeriksa tiap 15 detik dan
+  menyalakan lagi `pool-watch.ps1` dalam 10 detik kalau supervisor berhenti,
+  tanpa perlu login ulang. Satu slot juga hanya boleh punya satu recycle
+  berjalan.
 - **Profil per-SSID**: wifi biasa memakai MASQUE/QUIC; `UNDIPConnect` memakai
   HTTP/2 di atas TCP 443.
-- **Pin manual 30 menit**: pilihan profil dari UI ditulis ke `campus\manual.json`
-  supaya watcher SSID tidak membalikkannya; habis 30 menit kembali otomatis.
+- **Pin manual + sticky**: pilihan profil dari UI ditulis ke `campus\manual.json`
+  (default 4 jam) supaya watcher SSID tidak membalikkannya. Selama config masih
+  `http-connect` dan pool sehat, `wifi-mode.ps1` memperpanjang pin sendiri 30
+  menit; pin hanya dilepas kalau pool memang bukan jalur trafik lagi.
+- **Keepalive 60 detik**: rotator mengecek tiap upstream dengan CONNECT
+  sungguhan tiap 60 s, bukan 15 s — 4 device = 5.760 tunnel/hari, bukan 23.040.
+  Deteksi tidak berkurang: device mati tetap terlihat dari request user + probe.
+- **Recycle hemat**: `-RecycleAfterMin 240` (4 jam) + `-RecycleMaxPerHour 4` +
+  `-BlacklistHoldMin 20`. Recycle 30 menit membuat 168 putaran/hari dan ~50%
+  di antaranya dipicu prefix yang sama; hold 20 menit memutus roulette itu.
+- **Alarm `healthy=0`**: rotator mati, 0 device hidup, atau tidak ada upstream
+  tersedia lebih dari `-AlertAfterSec 90` -> `campus\ALERT.txt`,
+  `logs\alerts.log`, popup Windows (maks 1x/15 menit), dan snapshot
+  `diagnosa.ps1`. File dihapus otomatis saat pool pulih. Uji dengan
+  `-TestAlert`, matikan dengan `-NoAlert`.
 - **Kontrol dari OpenCode**: `/ngalir`, `/ngalir-stats`, `/rotate`, `/recycle`,
   `/auto` (alias lama `/unlimited`, `/unlimited-stats`, `/ustats` tetap jalan).
 

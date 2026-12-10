@@ -46,8 +46,10 @@ Do
     ' Run(..., 0, True) = tanpa jendela, tunggu sampai supervisor berhenti.
     sh.Run ps, 0, True
     ' Beri jeda supaya kalau pool-watch langsung keluar (mis. mutex: instance
-    ' lain sudah jalan) loop ini tidak berputar tiap detik.
-    WScript.Sleep 60000
+    ' lain sudah jalan) loop ini tidak berputar tiap detik. 10 detik, bukan 60:
+    ' kalau supervisor mati mendadak, jeda ini yang menentukan berapa lama pool
+    ' dibiarkan tanpa penjaga.
+    WScript.Sleep 10000
   Else
     WScript.Sleep 15000
   End If
