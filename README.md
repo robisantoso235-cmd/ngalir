@@ -104,7 +104,7 @@ campus/
   wifi-mode.ps1          reconcile SSID -> profil (satu-satunya otoritas)
   wifi-mode.cmd          watcher background (15 s)
   pool-watch.ps1         penjaga pool: heal rotator/usque, recycle slot, fallback
-  pool-watch.vbs         launcher tanpa jendela untuk pool-watch.ps1
+  pool-watch.vbs         guard tanpa jendela: loop 15 s + kunci tunggal
   pool-on.ps1            nyalakan usque --http2 + rotator 8899
   pool-off.ps1           matikan pool, kembali ke profil home
   recycle.ps1            enroll kunci P-256 baru tanpa menambah device

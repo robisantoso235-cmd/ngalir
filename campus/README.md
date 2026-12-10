@@ -37,7 +37,7 @@ Kontrak runtime yang dipakai:
     wifi-mode.ps1              SATU-SATUNYA pengatur: baca SSID -> terapkan profil -> verifikasi
     wifi-mode.cmd              watcher background (interval 15 s)
     pool-watch.ps1             penjaga pool: heal rotator/usque, recycle slot, fallback
-    pool-watch.vbs             launcher tanpa jendela untuk pool-watch.ps1
+    pool-watch.vbs             guard tanpa jendela: loop 15 s + kunci tunggal
     pool-on.ps1                nyalakan usque --http2 + rotator (tulis profil campus)
     pool-off.ps1               matikan pool, kembalikan profil home
     CEK-KAMPUS.cmd             menu manual
@@ -122,12 +122,27 @@ powershell ... -File pool-watch.ps1 -NoFallback            # jangan pernah pakai
 
 Satu slot hanya boleh punya satu `recycle.ps1` berjalan: kalau jalur burn dan
 jalur "device rusak" meminta slot yang sama, permintaan kedua digabung ke yang
-sedang jalan (dua enroll bersamaan saling menimpa `warp-N.json`).
+sedang jalan (dua enroll bersamaan saling menimpa `warp-N.json`). Job burn yang
+menunggu tidak dihitung timeout selama `recycle.ps1` slot itu masih hidup; batas
+totalnya 15 menit supaya job yang benar-benar macet tetap berakhir.
+
+Saat mulai, `pool-watch.ps1` membandingkan `id` di semua `warp\warp-N.json`.
+Dua slot dengan `id` sama berarti satu record WARP dipakai dua device: enroll
+dan `PATCH /reg` slot kedua akan dijawab `401 Not authorized`, lalu recycle
+berputar tanpa henti. Peringatannya masuk `logs\pool-watch.log` sebelum kerusakan
+terjadi, jadi id bisa dipulihkan dari `warp-N.json.bak-*` lebih dulu.
 
 `pool-watch.vbs` bukan cuma launcher: dia loop 15 detik dan menyalakan lagi
 `pool-watch.ps1` kalau supervisor itu berhenti (crash, dibunuh, atau belum jalan
 sesudah logon). Karena itu autostart `NGALIR-PoolWatch.cmd` cukup menjalankan
 VBS-nya; supervisor tidak bisa mati diam sampai logon berikutnya.
+
+Guard-nya sendiri juga dijaga: `pool-watch.vbs` mengambil kunci file
+`logs\pool-watch.vbs.lock` dan keluar kalau kunci sudah dipegang guard lain.
+Tanpa itu, autostart + `setup.ps1` + klik manual bisa meninggalkan beberapa
+`wscript.exe` yang semuanya berputar tiap 15 detik (pernah menumpuk 8 proses).
+`pool-watch.ps1` tetap punya mutex sendiri, jadi dua supervisor tidak akan
+pernah berebut config walaupun ada dua guard.
 
 Log: `campus\logs\pool-watch.log` (aksi heal + status tiap 60 s).
 

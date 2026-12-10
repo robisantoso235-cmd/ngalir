@@ -125,6 +125,26 @@ function Read-Json([string]$path) {
   try { return ($raw | ConvertFrom-Json) } catch { return $null }
 }
 
+# Dua slot dengan `id` sama = satu record WARP dipakai dua device. Enroll/PATCH
+# untuk slot kedua akan dijawab 401 Not authorized dan recycle berputar tanpa
+# henti (pernah terjadi: warp-2 memakai id warp-1). Deteksi dini, cukup log.
+function Test-DuplicateWarpIds {
+  $seen = @{}
+  foreach ($f in @(Get-ChildItem -Path $warpDir -Filter 'warp-*.json' -File -ErrorAction SilentlyContinue)) {
+    if ($f.Name -notmatch '^warp-(\d+)\.json$') { continue }
+    $slotNow = $Matches[1]
+    $j = Read-Json $f.FullName
+    if (-not $j -or -not $j.id) { continue }
+    $idNow = [string]$j.id
+    if ($seen.ContainsKey($idNow)) {
+      $msg = "PERINGATAN: warp-{0}.json dan warp-{1}.json memakai id yang sama ({2}) - " -f $seen[$idNow], $slotNow, $idNow
+      Write-Log ($msg + 'PATCH /reg akan dijawab 401 Not authorized; pulihkan id asli dari backup sebelum recycle')
+    } else {
+      $seen[$idNow] = $slotNow
+    }
+  }
+}
+
 function Write-NoBom([string]$path, [string]$text) {
   [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
 }
@@ -731,7 +751,17 @@ function Test-BurnPrefix($job, [string]$prefix, [string]$ip, [string]$warp) {
 }
 
 function Start-BurnRecycle($job, [int64]$epoch) {
-  Start-Recycle $job.slot "http://127.0.0.1:$RotatorPort" 'burn-free-limit'
+  if (-not (Start-Recycle $job.slot "http://127.0.0.1:$RotatorPort" 'burn-free-limit')) {
+    # Slot sedang di-recycle jalur lain (mis. device rusak). Jangan menandai
+    # phase 'recycle': recycleAt yang baru akan langsung timeout karena recycle
+    # yang benar-benar jalan belum selesai, dan job berputar tiap interval.
+    $job.phase = 'retry'
+    $job.retryAt = $epoch + $burnRetryDelaySec
+    Save-BurnQueueJob $job
+    Write-Log ("burn-recycle: slot {0} {1} menunggu recycle lain selesai -> cek lagi {2}s" -f `
+        $job.slot, $job.addr, $burnRetryDelaySec)
+    return $job
+  }
   $slotLast[$job.slot] = $epoch
   $job.phase = 'recycle'
   $job.recycleAt = $epoch
@@ -740,6 +770,7 @@ function Start-BurnRecycle($job, [int64]$epoch) {
   Save-BurnQueueJob $job
   Write-Log ("burn-recycle: slot {0} {1} mulai recycle (percobaan {2}, old={3})" -f `
       $job.slot, $job.addr, $job.attempts, $(if ($job.oldPrefix) { $job.oldPrefix } else { '?' }))
+  return $job
 }
 
 function Retry-BurnJob($job, [int64]$epoch, [string]$reason) {
@@ -775,6 +806,16 @@ function Step-BurnJob($job, [int64]$epoch) {
   }
 
   if ($job.phase -eq 'recycle') {
+    # recycle.ps1 bisa lambat (enroll lewat proxy device lain). Selama prosesnya
+    # masih hidup, jangan hitung timeout: cukup tunggu, dengan batas total 15
+    # menit supaya job yang benar-benar macet tetap berakhir.
+    if (Test-RecycleRunning $job.slot) {
+      $age = 0
+      $dto = [DateTimeOffset]::MinValue
+      if ([DateTimeOffset]::TryParse([string]$job.at, [ref]$dto)) { $age = $epoch - $dto.ToUnixTimeSeconds() }
+      if ($age -lt 900) { return $job }
+      return (Retry-BurnJob $job $epoch 'recycle-macet')
+    }
     if (($epoch - $job.recycleAt) -gt $burnRecycleTimeoutSec) {
       return (Retry-BurnJob $job $epoch 'recycle-timeout')
     }
@@ -856,6 +897,7 @@ $wifiModeRunning = $false
 $lastSaved = ''
 
 Write-Log ("pool-watch mulai (interval={0}s devices={1} recycleAfter={2}min fallbackAfter={3}s probe={4}s)" -f $IntervalSec, $Devices, $RecycleAfterMin, $FallbackAfterSec, $ProbeEverySec)
+Test-DuplicateWarpIds
 
 while ($true) {
   $now = [DateTime]::UtcNow

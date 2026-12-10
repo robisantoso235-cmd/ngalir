@@ -6,10 +6,28 @@
 ' hanya menyalakan instance baru kalau memang belum ada yang jalan, jadi tidak
 ' pernah ada dua supervisor yang berebut config.
 '
+' Satu guard saja: autostart, setup.ps1, dan klik manual bisa memanggil file ini
+' berkali-kali. Tanpa kunci, tiap pemanggilan meninggalkan satu wscript.exe yang
+' berputar tiap 15 detik (pernah menumpuk 8 proses). Kunci memakai file lock di
+' folder logs; handle ditutup otomatis oleh OS kalau guard ini mati.
+'
 ' Dipakai autostart NGALIR-PoolWatch.cmd (Startup, user-level, tanpa admin) dan
 ' bisa dijalankan manual: wscript.exe pool-watch.vbs
+On Error Resume Next
+Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 base = Left(WScript.ScriptFullName, InStrRev(WScript.ScriptFullName, "\"))
+logs = base & "logs"
+If Not fso.FolderExists(logs) Then fso.CreateFolder logs
+
+Set lockFile = fso.OpenTextFile(logs & "\pool-watch.vbs.lock", 2, True)
+If Err.Number <> 0 Then
+  ' Guard lain sudah memegang kunci: keluar tanpa suara.
+  WScript.Quit 0
+End If
+lockFile.WriteLine "pid-ish " & Now
+On Error GoTo 0
+
 ps = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & base & "pool-watch.ps1"""
 
 Function PoolWatchRunning()
